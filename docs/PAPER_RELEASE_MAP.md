@@ -1,6 +1,7 @@
 # Paper and public-release correspondence
 
-Paper: [arXiv:2610.12368v1](https://arxiv.org/abs/2610.12368v1).
+Paper: [arXiv:2610.12368v2](https://arxiv.org/abs/2610.12368v2).
+The release records below document the original experiments and public runtime; updating the paper link does not add new validation results.
 Project: [litenwm.github.io](https://litenwm.github.io/).
 
 This is a research-source and Go2 runtime release, not a claim that every
@@ -40,9 +41,9 @@ See `robot/runtime_contract.json`, `robot/OPTIMIZATIONS.md` and
 
 ## Version identities
 
-- Paper citation: arXiv:2610.12368v1, 2026-10-08.
+- Current paper: arXiv:2610.12368v2; the original release records refer to the first version.
 - Public source release: v1.0.0.
-- Frozen model: sealed three-domain V70, 2026-07-29.
+- Frozen model: the released three-dataset ensemble trained on RECON, SCAND and SACSoN; checkpoint identities are recorded in the model manifests.
 - Model ensemble seeds: 1701, 1702 and 1703; selector members: 0, 1 and 2.
 - Asset file identities: `robot/assets_manifest.json`.
 - Original model identity record: `manifests/latest_weights.json`; some old

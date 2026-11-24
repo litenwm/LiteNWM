@@ -20,7 +20,7 @@
   "robot_asset_manifest": "robot/assets_manifest.json",
   "robot_live_validation": "not performed for modified public variant",
   "project_url": "https://litenwm.github.io/",
-  "paper_url": "https://arxiv.org/abs/2610.12368",
+  "paper_url": "https://arxiv.org/abs/2610.12368v2",
   "repository_url": "https://github.com/litenwm/LiteNWM",
   "project_license": "CC-BY-NC-4.0; third-party exceptions apply"
 }

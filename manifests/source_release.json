@@ -30,8 +30,8 @@
     },
     {
       "path": "CITATION.cff",
-      "size_bytes": 1381,
-      "sha256": "b40d7853106d28d5156043e6b7ca988b7a9abe4965761c68bdb7de843698ccd8"
+      "size_bytes": 1383,
+      "sha256": "fc7b9a4d31de590fddecbf829eeeb1b089391a3ef742e24a897e11ed6ed325e9"
     },
     {
       "path": "configs/inference.example.json",
@@ -1105,8 +1105,8 @@
     },
     {
       "path": "docs/PAPER_RELEASE_MAP.md",
-      "size_bytes": 3999,
-      "sha256": "d6db8ab6f0e0b0471d443226f2cee18044ebb128b4d21ce2aa7364df309061d5"
+      "size_bytes": 4278,
+      "sha256": "d5aecb274ae80a7f110d9585c74afc6bd512b171daeb5d602916f9cc2c7bbf8e"
     },
     {
       "path": "docs/PROTOCOL.md",
@@ -1180,18 +1180,18 @@
     },
     {
       "path": "README.md",
-      "size_bytes": 8357,
-      "sha256": "96a083a1aa717fa40cfd1fb68da5825ffc003fe53fb0f3498ad25240195853bc"
+      "size_bytes": 8850,
+      "sha256": "f7ce3a0d9dd2228cf5e5ba9f5b37da9c06efc1b9ff6d38ef82fec20e035394dd"
     },
     {
       "path": "README.zh-CN.md",
-      "size_bytes": 6814,
-      "sha256": "267e604b31520c2d08ea430996e77d3749e890cabd9603692117e0d61249a0ce"
+      "size_bytes": 8341,
+      "sha256": "23504cf88cf923a48358f5e64816beec6f45048cc52077e5050cec6f3b749473"
     },
     {
       "path": "RELEASE_INFO.json",
-      "size_bytes": 946,
-      "sha256": "26758819449b5f509273d983442120f25c875edae915b78d40065b0f4a782b48"
+      "size_bytes": 948,
+      "sha256": "2a8bf520cde4fc77a3824da8b506da1304e114d39d9b436af15bfd4b5cc756f8"
     },
     {
       "path": "requirements.txt",
