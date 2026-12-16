@@ -104,6 +104,7 @@ from v70_persistent_planner_fast import (
 )
 from v70_process_utils import reap_process_bounded
 from fresh_plan_gate import FreshPlanGate
+from v70_mirror_consensus import plan_mirror_consensus
 from v70_runtime_contract import motion_interlock_allows_nonzero
 from v70_scan_only_artifacts import (
     write_partial_scan_artifacts,
@@ -162,6 +163,11 @@ ABSTENTION_FORWARD_TOTAL_M = 0.24
 ABSTENTION_FORWARD_MIN_TEMPORAL_DISTANCE = 9.0
 ABSTENTION_FORWARD_MIN_DINO_DISTANCE = 0.42
 ABSTENTION_FORWARD_MAX_ABS_YAW_RAD = 0.12
+LAST_VALID_ACTION_REPLAY_MAX_AGE_S = 30.0
+# A slow inference may span several short H1 executions.  Keep enough
+# bounded coverage to avoid an endpoint stop, but never let replay become an
+# unlimited substitute for fresh planning.
+LAST_VALID_ACTION_REPLAY_MAX_REPEATS = 12
 ABSTENTION_NEAR_TARGET_STEP_M = 0.06
 ABSTENTION_NEAR_TARGET_MAX_CENTER_OFFSET = 0.08
 ABSTENTION_NEAR_TARGET_MAX_ABS_YAW_RAD = 0.08
@@ -1270,6 +1276,49 @@ def parse_args() -> argparse.Namespace:
             "automatic route completion, and require the operator to stop"
         ),
     )
+    parser.add_argument(
+        "--execution-policy",
+        choices=("realrobot", "fresh_h1"),
+        default="realrobot",
+        help=(
+            "realrobot: the real-robot execution layer (gated H2, "
+            "continuous handoff, arc fit, visual turn and bounded last-valid "
+            "replay); fresh_h1: the public release policy, one fresh H1 per "
+            "plan and zero velocity on every abstention"
+        ),
+    )
+    parser.add_argument(
+        "--disable-support-recovery",
+        action="store_true",
+        help=(
+            "do not evaluate the sealed-support recovery pool when the "
+            "learned candidates are all rejected (enabled in every mode "
+            "by default; the recovery pool still passes every gate)"
+        ),
+    )
+    parser.add_argument(
+        "--mirror-consensus",
+        choices=("off", "consensus", "fallback"),
+        default="fallback",
+        help=(
+            "fallback: when a plan without directional context abstains, "
+            "plan the left-right mirrored observation and reflect its gated "
+            "selection back; consensus: always plan both and keep the lower "
+            "energy (about 2x planning time); off: single plan"
+        ),
+    )
+    parser.add_argument(
+        "--last-valid-replay-max-repeats",
+        type=int,
+        default=4,
+        help="realrobot policy: replays of one accepted H1 (0 disables)",
+    )
+    parser.add_argument(
+        "--last-valid-replay-max-age",
+        type=float,
+        default=10.0,
+        help="realrobot policy: maximum age of a replayed H1 in seconds",
+    )
     parser.add_argument("--shadow-once", action="store_true")
     parser.add_argument(
         "--scan-only",
@@ -1558,6 +1607,15 @@ def validate_args(args: argparse.Namespace) -> None:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
     if args.operator_stop_only and not args.live:
         raise ValueError("--operator-stop-only requires --live")
+    if args.execution_policy not in ("realrobot", "fresh_h1"):
+        raise ValueError("--execution-policy must be realrobot or fresh_h1")
+    if args.mirror_consensus not in ("off", "consensus", "fallback"):
+        raise ValueError("--mirror-consensus must be off, consensus or fallback")
+    if not 0 <= int(args.last_valid_replay_max_repeats) <= 24:
+        raise ValueError("--last-valid-replay-max-repeats must be in [0, 24]")
+    replay_age = float(args.last_valid_replay_max_age)
+    if not math.isfinite(replay_age) or not 0.0 < replay_age <= 60.0:
+        raise ValueError("--last-valid-replay-max-age must be in (0, 60]")
     if args.settle_plan_prefetch and (
         not args.live or not args.operator_stop_only
     ):
@@ -2265,6 +2323,9 @@ class V70LiveNavNode(Node):
         self.operator_hint_directions: list[int] = []
         self.operator_direction_prior = 0
         self.consecutive_plan_holds = 0
+        self.last_non_abstained_action: np.ndarray | None = None
+        self.last_non_abstained_action_time = 0.0
+        self.last_non_abstained_action_repeats = 0
         self.outdoor_junction_forward_turn_committed = False
         self.cumulative_scan_translation_m = 0.0
         self.external_control_rebase_pending = False
@@ -2382,7 +2443,12 @@ class V70LiveNavNode(Node):
         self.route_intent_direction = 0
         self.route_intent_endpoint_y_m: float | None = None
         self.route_intent_opposite_streak = 0
+        # One planning sequence can start at most one fresh action under
+        # either policy. Bounded replay below is logged separately.
         self.fresh_plan_gate = FreshPlanGate()
+        self.action_reuse_enabled = bool(
+            getattr(args, "execution_policy", "realrobot") == "realrobot"
+        )
         self.pending_execution_actions: list[np.ndarray] = []
         self.execution_prefix_step = 0
         self.execution_prefix_audit: dict[str, Any] | None = None
@@ -4154,7 +4220,14 @@ class V70LiveNavNode(Node):
                     or operator_guided_consensus.get("authorized")
                     or taught_route_authorized
                 )
-                result = self.planner.plan(
+                # Mirror consensus runs only without directional context;
+                # visual, taught-route and operator fields below are always
+                # computed from the real (unmirrored) observation.
+                result = plan_mirror_consensus(
+                    self.planner,
+                    mode=str(
+                        getattr(self.args, "mirror_consensus", "off")
+                    ),
                     observations=job.observations,
                     goal_image=planner_goal_image,
                     poses=job.poses,
@@ -4209,8 +4282,13 @@ class V70LiveNavNode(Node):
                         )
                         else None
                     ),
+                    # Stationary plans in every mode may resample NoMaD once
+                    # after an abstention; every sample passes the same gates.
                     allow_abstention_resample=bool(
-                        self.args.operator_stop_only
+                        (
+                            self.args.operator_stop_only
+                            or self.action_reuse_enabled
+                        )
                         and not job.motion_prefetch
                     ),
                 )
@@ -4522,28 +4600,874 @@ class V70LiveNavNode(Node):
         self.consecutive_plan_holds = 0
         self.cumulative_scan_translation_m = 0.0
 
+    def _start_target_loss_forward_continuation(
+        self,
+        *,
+        result: dict[str, Any],
+        summary: dict[str, Any],
+        continuity: dict[str, Any],
+        trusted_scale: float | None,
+        latest: Pose2D,
+        now: float,
+    ) -> bool:
+        """Advance one bounded fresh H1 instead of scanning on a brief miss."""
 
+        if not self.action_reuse_enabled:
+            summary["target_loss_forward_continuation"] = {
+                "allowed": False,
+                "reason": "disabled_by_execution_policy",
+            }
+            return False
 
+        selected_actions = np.asarray(
+            result.get("selected_actions_h4", []),
+            dtype=np.float64,
+        )
+        first_action = (
+            selected_actions[0]
+            if selected_actions.ndim == 2 and len(selected_actions)
+            else np.asarray([], dtype=np.float64)
+        )
+        action, audit = bounded_target_loss_forward_action(
+            first_action,
+            planner_abstained=bool(result.get("abstained", True)),
+            trusted_scale_ratio=trusted_scale,
+            accumulated_distance_m=(
+                self.target_visual_loss_forward_distance_m
+            ),
+            route_direction=int(self.route_intent_direction),
+            continuous_arc_max_vx=(
+                self.follower.config.continuous_forward_arc_max_vx
+            ),
+            continuous_arc_min_wz=self.follower.config.drive_min_wz,
+            continuous_arc_turn_tolerance_rad=(
+                self.follower.config.turn_tolerance_rad
+            ),
+            continuous_arc_drive_tolerance_m=(
+                self.follower.config.drive_tolerance_m
+            ),
+        )
+        summary["target_loss_forward_continuation"] = audit
+        if action is None:
+            return False
 
+        self.target_visual_loss_forward_distance_m += float(
+            audit["commanded_distance_m"]
+        )
+        self.approach_mode = bool(audit.get("approach_budget"))
+        self.pending_execution_actions.clear()
+        self.execution_prefix_step = 1
+        self.short_buffered_prefetch_allowed = False
+        self.execution_prefix_audit = {
+            "schema": "v70_directional_execution_prefix_v1",
+            "enabled": True,
+            "active": True,
+            "reason": "target_loss_forward_continuation",
+            "prefix_steps": 1,
+            "visual_target_continuity": continuity,
+            "continuation": audit,
+        }
+        self.last_plan_summary = summary
+        self.settle_prefetch_after = None
+        self.rolling_prefetch_after = now
+        start = self.follower.start(action, latest, now)
+        self.last_command = start
+        if start.fault:
+            self._latch_fault(
+                f"target_loss_continuation_rejected:{start.reason}"
+            )
+            return True
+        self._reset_plan_hold_budget("target_loss_forward_continuation_started")
+        self._log(
+            "target_loss_forward_continuation_started",
+            sequence=summary.get("sequence"),
+            loss_holds=self.target_visual_loss_holds,
+            accumulated_distance_m=(
+                self.target_visual_loss_forward_distance_m
+            ),
+            execution_action=action.tolist(),
+            continuation=audit,
+            follower_phase=start.phase.value,
+        )
+        return True
+
+    def _start_last_valid_action_replay(
+        self,
+        *,
+        summary: dict[str, Any],
+        latest: Pose2D,
+        now: float,
+        interlock: bool,
+        taught_path_active: bool,
+    ) -> bool:
+        """Replay a recent accepted H1 while a taught-route plan abstains."""
+        if not self.action_reuse_enabled:
+            summary["last_valid_action_replay"] = {
+                "allowed": False,
+                "reason": "disabled_by_execution_policy",
+            }
+            return False
+        max_repeats = int(self.args.last_valid_replay_max_repeats)
+        max_age_s = float(self.args.last_valid_replay_max_age)
+        action = self.last_non_abstained_action
+        age_s = now - self.last_non_abstained_action_time
+        allowed = bool(
+            interlock
+            and action is not None
+            and np.asarray(action).shape == (3,)
+            and np.all(np.isfinite(action))
+            and 0.0 <= age_s <= max_age_s
+            and self.last_non_abstained_action_repeats < max_repeats
+        )
+        audit = {
+            "allowed": allowed,
+            "taught_path_active": taught_path_active,
+            "interlock": bool(interlock),
+            "age_s": age_s,
+            "repeat_index": self.last_non_abstained_action_repeats + 1,
+            "max_repeats": max_repeats,
+            "max_age_s": max_age_s,
+        }
+        summary["last_valid_action_replay"] = audit
+        if not allowed:
+            audit["reason"] = (
+                "repeat_limit_exhausted"
+                if self.last_non_abstained_action_repeats >= max_repeats
+                else (
+                    "source_action_expired"
+                    if age_s > max_age_s
+                    else "source_action_or_interlock_unavailable"
+                )
+            )
+            return False
+
+        replay = np.asarray(action, dtype=np.float32).copy()
+        # Replaying a turning H1 repeatedly compounds its yaw.
+        # During a planning gap, preserve forward motion but re-derive lateral
+        # steering from the sealed taught-route intent; straight sections must
+        # remain straight, while a known turn keeps only a bounded signed yaw.
+        taught_guide = summary.get("taught_path_guide") or {}
+        replay_direction = int(taught_guide.get("route_intent_direction", 0) or 0)
+        if replay_direction == 0:
+            replay[1] = 0.0
+            replay[2] = 0.0
+        else:
+            replay[2] = float(
+                replay_direction * min(abs(float(replay[2])), 0.10)
+            )
+            replay[1] = float(
+                np.clip(float(replay[0]) * math.tan(float(replay[2])), -0.018, 0.018)
+            )
+        self.pending_execution_actions.clear()
+        self.execution_prefix_step = 1
+        self.short_buffered_prefetch_allowed = False
+        self.execution_prefix_audit = {
+            "schema": "v70_directional_execution_prefix_v1",
+            "enabled": True,
+            "active": True,
+            "reason": "planner_abstention_last_valid_action_replay",
+            "prefix_steps": 1,
+            "replay": audit,
+        }
+        self.last_plan_summary = summary
+        self.settle_prefetch_after = None
+        self.rolling_prefetch_after = now
+        start = self.follower.start(replay, latest, now)
+        self.last_command = start
+        if start.fault:
+            audit["allowed"] = False
+            audit["reason"] = f"follower_rejected:{start.reason}"
+            self._log("last_valid_action_replay_rejected", replay=audit)
+            return False
+        self.last_non_abstained_action_repeats += 1
+        # Keep the timestamp tied to the fresh planner result. Refreshing it
+        # here made an old H1 immortal. Also retain the hold count so repeated
+        # abstentions can activate the planner's stronger recovery path.
+        self._log(
+            "action_started",
+            selected_first_action=[0.0, 0.0, 0.0],
+            execution_action=replay.tolist(),
+            execution_prefix=self.execution_prefix_audit,
+            follower_phase=start.phase.value,
+        )
+        self._log(
+            "planner_abstention_last_valid_action_replayed",
+            execution_action=replay.tolist(),
+            replay=audit,
+        )
+        return True
+
+    def _start_abstention_forward_reposition(
+        self,
+        *,
+        summary: dict[str, Any],
+        latest: Pose2D,
+        now: float,
+        interlock: bool,
+    ) -> bool:
+        """Move the camera a bounded distance after a qualified abstention."""
+
+        if not self.action_reuse_enabled:
+            summary["abstention_forward_reposition"] = {
+                "allowed": False,
+                "reason": "disabled_by_execution_policy",
+            }
+            return False
+
+        visual = summary.get("visual_bearing") or {}
+        proximity = summary.get("visual_goal_proximity") or {}
+        temporal = summary.get("nomad_temporal_distance")
+        dino = summary.get("dinov3_current_goal_cosine_distance")
+        remaining_budget = max(
+            0.0,
+            ABSTENTION_FORWARD_TOTAL_M
+            - self.abstention_forward_distance_m,
+        )
+        audit: dict[str, Any] = {
+            "schema": "v70_abstention_forward_reposition_v1",
+            "allowed": False,
+            "reason": "not_evaluated",
+            "accumulated_distance_m": self.abstention_forward_distance_m,
+            "remaining_budget_m": remaining_budget,
+            "nomad_temporal_distance": temporal,
+            "dino_cosine_distance": dino,
+        }
+        center = visual.get("center_x_norm")
+        bearing = visual.get("bearing_rad")
+        scale_ratio = proximity.get("scale_ratio")
+        latest_scale_ratio = proximity.get("latest_scale_ratio")
+        opposing = int(visual.get("opposing_count", 0) or 0)
+        consensus = int(visual.get("consensus_count", 0) or 0)
+        reliable_centered_near_visual = bool(
+            proximity.get("available")
+            and proximity.get("approach")
+            and not proximity.get("precision_hold")
+            and visual.get("valid")
+            and consensus >= 3
+            and opposing == 0
+            and center is not None
+            and math.isfinite(float(center))
+            and abs(float(center) - 0.5)
+            <= ABSTENTION_NEAR_TARGET_MAX_CENTER_OFFSET
+            and isinstance(bearing, (int, float))
+            and math.isfinite(float(bearing))
+        )
+        near_target_scale_margin = bool(
+            isinstance(scale_ratio, (int, float))
+            and math.isfinite(float(scale_ratio))
+            and float(scale_ratio) >= 0.0
+            and float(scale_ratio)
+            <= ABSTENTION_NEAR_TARGET_MAX_SCALE_RATIO
+            and isinstance(latest_scale_ratio, (int, float))
+            and math.isfinite(float(latest_scale_ratio))
+            and float(latest_scale_ratio) >= 0.0
+            and float(latest_scale_ratio)
+            <= ABSTENTION_NEAR_TARGET_MAX_LATEST_SCALE_RATIO
+        )
+        centered_near_target = bool(
+            reliable_centered_near_visual and near_target_scale_margin
+        )
+        near_target_step_available = bool(
+            not self.abstention_near_target_step_used
+        )
+        far_target = bool(
+            not self.approach_mode
+            and isinstance(temporal, (int, float))
+            and isinstance(dino, (int, float))
+            and math.isfinite(float(temporal))
+            and math.isfinite(float(dino))
+            and float(temporal) >= ABSTENTION_FORWARD_MIN_TEMPORAL_DISTANCE
+            and float(dino) >= ABSTENTION_FORWARD_MIN_DINO_DISTANCE
+        )
+        if not (self.args.operator_stop_only and interlock):
+            audit["reason"] = "interlock_or_mode"
+        elif self.precision_goal_hold or proximity.get("precision_hold"):
+            audit["reason"] = "near_target_hold"
+        elif remaining_budget < 0.04 - 1.0e-9:
+            audit["reason"] = "forward_budget_exhausted"
+        elif self.approach_mode and reliable_centered_near_visual and not (
+            near_target_scale_margin
+        ):
+            audit["reason"] = "near_target_scale_margin_insufficient"
+        elif self.approach_mode and not centered_near_target:
+            audit["reason"] = "near_target_not_centered"
+        elif centered_near_target and not near_target_step_available:
+            audit["reason"] = "near_target_forward_budget_exhausted"
+        elif not (far_target or centered_near_target):
+            audit["reason"] = "far_target_evidence_missing"
+        else:
+            direction = int(visual.get("direction", 0) or 0)
+            visual_conflict = bool(
+                visual.get("valid")
+                and direction in (-1, 1)
+                and opposing > 1
+            )
+            if visual_conflict:
+                audit["reason"] = "visual_direction_conflict"
+            else:
+                yaw = 0.0
+                reliable_lateral = bool(
+                    visual.get("valid")
+                    and direction in (-1, 1)
+                    and consensus >= 2
+                    and opposing <= 1
+                    and center is not None
+                    and math.isfinite(float(center))
+                    and abs(float(center) - 0.5)
+                    >= DIRECTIONAL_RECOVERY_MIN_CENTER_OFFSET
+                    and isinstance(bearing, (int, float))
+                    and math.isfinite(float(bearing))
+                )
+                if reliable_lateral:
+                    yaw = float(np.clip(
+                        float(bearing),
+                        -ABSTENTION_FORWARD_MAX_ABS_YAW_RAD,
+                        ABSTENTION_FORWARD_MAX_ABS_YAW_RAD,
+                    ))
+                elif centered_near_target:
+                    yaw = float(np.clip(
+                        float(bearing),
+                        -ABSTENTION_NEAR_TARGET_MAX_ABS_YAW_RAD,
+                        ABSTENTION_NEAR_TARGET_MAX_ABS_YAW_RAD,
+                    ))
+                distance = min(
+                    (
+                        ABSTENTION_NEAR_TARGET_STEP_M
+                        if centered_near_target
+                        else ABSTENTION_FORWARD_STEP_M
+                    ),
+                    remaining_budget,
+                )
+                raw_action = np.asarray(
+                    [
+                        distance * math.cos(yaw),
+                        distance * math.sin(yaw),
+                        yaw,
+                    ],
+                    dtype=np.float32,
+                )
+                action, arc_fit = fit_action_to_continuous_arc(
+                    raw_action,
+                    continuous_arc_max_vx=(
+                        self.follower.config.continuous_forward_arc_max_vx
+                    ),
+                    continuous_arc_min_wz=self.follower.config.drive_min_wz,
+                    continuous_arc_turn_tolerance_rad=(
+                        self.follower.config.turn_tolerance_rad
+                    ),
+                    continuous_arc_drive_tolerance_m=(
+                        self.follower.config.drive_tolerance_m
+                    ),
+                    maximum_distance_m=(
+                        self.follower.config.max_action_distance_m
+                    ),
+                    maximum_abs_yaw_rad=(
+                        self.follower.config.continuous_forward_arc_max_yaw_rad
+                    ),
+                )
+                self.abstention_forward_distance_m += distance
+                if centered_near_target:
+                    self.abstention_near_target_step_used = True
+                audit.update(
+                    {
+                        "allowed": True,
+                        "reason": (
+                            "bounded_centered_near_target_advance"
+                            if centered_near_target
+                            else "bounded_far_target_viewpoint_advance"
+                        ),
+                        "reliable_lateral_visual": reliable_lateral,
+                        "centered_near_target": centered_near_target,
+                        "commanded_distance_m": distance,
+                        "commanded_yaw_rad": float(action[2]),
+                        "arc_fit": arc_fit,
+                    }
+                )
+                summary["abstention_forward_reposition"] = audit
+                self.pending_execution_actions.clear()
+                self.execution_prefix_step = 1
+                self.short_buffered_prefetch_allowed = False
+                self.execution_prefix_audit = {
+                    "schema": "v70_directional_execution_prefix_v1",
+                    "enabled": True,
+                    "active": True,
+                    "reason": "planner_abstention_forward_reposition",
+                    "prefix_steps": 1,
+                    "reposition": audit,
+                }
+                self.last_plan_summary = summary
+                self.settle_prefetch_after = None
+                self.rolling_prefetch_after = now
+                start = self.follower.start(action, latest, now)
+                self.last_command = start
+                if start.fault:
+                    self._latch_fault(
+                        "abstention_forward_reposition_rejected:"
+                        f"{start.reason}"
+                    )
+                    return True
+                self._log(
+                    "action_started",
+                    selected_first_action=[0.0, 0.0, 0.0],
+                    execution_action=action.tolist(),
+                    execution_prefix=self.execution_prefix_audit,
+                    follower_phase=start.phase.value,
+                )
+                self._log(
+                    "planner_abstention_forward_reposition_started",
+                    reposition=audit,
+                    follower_phase=start.phase.value,
+                )
+                return True
+
+        summary["abstention_forward_reposition"] = audit
+        self.last_plan_summary = summary
+        self._log(
+            "planner_abstention_forward_reposition_skipped",
+            reposition=audit,
+        )
+        return False
+
+    def _start_inflight_forward_bridge(
+        self,
+        *,
+        command: FollowerCommand,
+        latest: Pose2D,
+        now: float,
+        motion_applied: bool,
+    ) -> FollowerCommand | None:
+        """Use one short straight step while the already-started plan finishes."""
+
+        if not self.action_reuse_enabled:
+            return None
+
+        sequence = self.inflight_plan_sequence
+        snapshot_pose = self.inflight_plan_snapshot_pose
+        summary = self.last_plan_summary or {}
+        if sequence is None or snapshot_pose is None:
+            return None
+        if not self.output_queue.empty():
+            return None
+        translation_since_snapshot = math.hypot(
+            latest.x - snapshot_pose.x,
+            latest.y - snapshot_pose.y,
+        )
+        visual_bearing = summary.get("visual_bearing") or {}
+        distance, audit = bounded_inflight_forward_bridge_distance(
+            normal_drive_completion=bool(
+                command.phase is FollowerPhase.SETTLE
+                and command.reason == "drive_complete_settle_started"
+                and self.follower.reason
+                == "drive_complete_settle_started"
+                and not command.replan_required
+                and not self.pending_execution_actions
+            ),
+            motion_prefetch_inflight=bool(
+                self.plan_inflight and self.inflight_plan_motion_prefetch
+            ),
+            bridge_already_started=bool(
+                self.planning_gap_bridge_sequence == sequence
+            ),
+            translation_since_snapshot_m=translation_since_snapshot,
+            approach_mode=self.approach_mode,
+            precision_goal_hold=self.precision_goal_hold,
+            target_loss_holds=self.target_visual_loss_holds,
+            target_locked=self.target_visual_locked,
+            trusted_scale_ratio=self.target_visual_trusted_scale_ratio,
+            nomad_temporal_distance=summary.get("nomad_temporal_distance"),
+            dino_cosine_distance=summary.get(
+                "dinov3_current_goal_cosine_distance"
+            ),
+            visual_valid=bool(visual_bearing.get("valid")),
+            visual_center_x_norm=visual_bearing.get("center_x_norm"),
+            yaw_error_rad=command.yaw_error_rad,
+            cross_track_m=command.cross_track_m,
+            safe_motion_applied=motion_applied,
+        )
+        summary["inflight_forward_bridge"] = audit
+        if distance is None:
+            self._log(
+                "inflight_forward_bridge_skipped",
+                sequence=sequence,
+                bridge=audit,
+            )
+            return None
+
+        previous_prefix_audit = self.execution_prefix_audit
+        self.pending_execution_actions.clear()
+        self.short_buffered_prefetch_allowed = False
+        self.execution_prefix_step += 1
+        self.execution_prefix_audit = {
+            "schema": "v70_inflight_forward_bridge_v1",
+            "active": True,
+            "reason": "bounded_far_target_bridge",
+            "bridge": audit,
+            "previous_execution_prefix": previous_prefix_audit,
+        }
+        self.planning_gap_bridge_sequence = sequence
+        self.planning_gap_bridge_active = True
+        self.planning_gap_bridge_started_time = now
+        self.follower.reset("inflight_forward_bridge_start")
+        start = self.follower.start(
+            np.asarray([distance, 0.0, 0.0], dtype=np.float32),
+            latest,
+            now,
+        )
+        if start.fault:
+            self._latch_fault(
+                f"inflight_forward_bridge_rejected:{start.reason}"
+            )
+            return start
+        bridged = self.follower.update(
+            latest,
+            now,
+            interlock_allows_motion=True,
+            motion_applied=motion_applied,
+        )
+        self._log(
+            "inflight_forward_bridge_started",
+            sequence=sequence,
+            bridge=audit,
+            follower_phase=bridged.phase.value,
+        )
+        return bridged
 
     def _handle_target_visual_recheck(
-        self, *, output: PlanningOutput, result: dict[str, Any], latest: Pose2D,
-        stationary: bool, drift_m: float, drift_yaw: float, now: float,
+        self,
+        *,
+        output: PlanningOutput,
+        result: dict[str, Any],
+        latest: Pose2D,
+        stationary: bool,
+        drift_m: float,
+        drift_yaw: float,
+        now: float,
     ) -> bool:
-        """A visual-only result can request fresh inference, never restore a plan."""
+        """Handle a cheap fresh-frame probe and request a full safe plan."""
+
         if not result.get("visual_recheck_only"):
             return False
-        self.target_visual_recheck_active = False
-        self.target_visual_recheck_after = 0.0
-        self.target_visual_recheck_count = 0
-        self.target_visual_recheck_step_used = False
-        self.target_visual_recheck_plan = None
-        self.pending_execution_actions.clear()
+        if not self.action_reuse_enabled:
+            # fresh_h1: a visual-only result can request fresh inference,
+            # never restore a cached plan or start a shortened H1.
+            self.target_visual_recheck_active = False
+            self.target_visual_recheck_after = 0.0
+            self.target_visual_recheck_count = 0
+            self.target_visual_recheck_step_used = False
+            self.target_visual_recheck_plan = None
+            self.pending_execution_actions.clear()
+            self._publish_zero()
+            self.next_plan_time = now
+            self._log(
+                "visual_recheck_requires_fresh_full_plan",
+                sequence=output.job.sequence,
+                stationary=stationary,
+                drift_m=drift_m,
+                drift_yaw_rad=drift_yaw,
+            )
+            return True
         self._publish_zero()
+        if not stationary:
+            self.target_visual_recheck_active = False
+            self.target_visual_recheck_count = 0
+            self.target_visual_recheck_plan = None
+            self._begin_external_control_rebase(
+                latest,
+                now,
+                reason="robot_moved_during_visual_recheck",
+            )
+            return True
+        current_interlock = bool(
+            self.args.live
+            and motion_interlock_allows_nonzero(
+                stop_file=self.stop_file,
+                arm_file=self.arm_file,
+            )
+        )
+        if self.args.live and (
+            not current_interlock
+            or not output.job.motion_authorized_at_snapshot
+            or output.job.interlock_generation != self.interlock_generation
+        ):
+            self.target_visual_recheck_active = False
+            self.target_visual_recheck_count = 0
+            self.target_visual_recheck_plan = None
+            self.next_plan_time = now + self.args.shadow_period
+            self._log(
+                "target_visual_recheck_discarded_authorization_epoch",
+                sequence=output.job.sequence,
+            )
+            return True
+
+        visual_bearing = result.get("visual_bearing", {})
+        continuity, locked, trusted_scale = visual_target_continuity(
+            visual_bearing,
+            {},
+            locked=self.target_visual_locked,
+            trusted_scale_ratio=self.target_visual_trusted_scale_ratio,
+        )
+        self.target_visual_locked = locked
+        self.target_visual_trusted_scale_ratio = trusted_scale
+        self.target_visual_recheck_count += 1
+        confirmed = bool(
+            self.target_visual_recheck_count
+            >= TARGET_VISUAL_RECHECK_MIN_NEW_FRAMES
+            and visual_target_loss_budget_reset_allowed(continuity)
+        )
+        if confirmed:
+            previous_holds = self.target_visual_loss_holds
+            cached_plan = self.target_visual_recheck_plan
+            self.target_visual_recheck_active = False
+            self.target_visual_recheck_after = 0.0
+            self.target_visual_recheck_count = 0
+            self.target_visual_recheck_step_used = False
+            self.target_visual_recheck_plan = None
+            self.target_visual_loss_holds = 0
+            self.target_visual_loss_forward_distance_m = 0.0
+            self.target_visual_last_plan_continuity_allowed = True
+            self.target_visual_unconfirmed_motion_anchor_pose = None
+            self._reset_plan_hold_budget(
+                "target_visual_recheck_confirmed"
+            )
+            reuse_reason = "no_cached_safe_plan"
+            if cached_plan is not None:
+                cached_stationary, cached_drift_m, cached_drift_yaw = (
+                    self._stationary_since_snapshot(
+                        cached_plan.job,
+                        latest,
+                    )
+                )
+                cached_age = now - cached_plan.job.snapshot_time
+                cached_authorized = bool(
+                    cached_plan.job.motion_authorized_at_snapshot
+                    and cached_plan.job.interlock_generation
+                    == self.interlock_generation
+                    and cached_plan.job.route_index == self.route.index
+                )
+                if (
+                    cached_stationary
+                    and cached_authorized
+                    and cached_age <= self.args.planner_timeout
+                    and cached_plan.result is not None
+                    and not bool(cached_plan.result.get("abstained", True))
+                ):
+                    cached_result = cached_plan.result
+                    cached_result["visual_bearing"] = visual_bearing
+                    cached_result["visual_goal_proximity"] = (
+                        visual_goal_proximity(
+                            visual_bearing,
+                            dino_cosine_distance=float(
+                                cached_result["dino"][
+                                    "current_goal_cosine_distance"
+                                ]
+                            ),
+                        )
+                    )
+                    self.target_visual_recheck_plan = None
+                    self._log(
+                        "target_visual_recheck_confirmed_safe_plan_reused",
+                        sequence=output.job.sequence,
+                        cached_sequence=cached_plan.job.sequence,
+                        cached_age_s=cached_age,
+                        cached_drift_m=cached_drift_m,
+                        cached_drift_yaw_rad=cached_drift_yaw,
+                        visual_target_continuity=continuity,
+                    )
+                    self._handle_plan_output(
+                        PlanningOutput(
+                            job=cached_plan.job,
+                            result=cached_result,
+                            completed_time=now,
+                        ),
+                        now,
+                    )
+                    return True
+                reuse_reason = (
+                    "cached_plan_stale_or_pose_changed"
+                    if cached_plan.result is not None
+                    else "cached_plan_missing_result"
+                )
+            self.target_visual_recheck_plan = None
+            self.next_plan_time = now
+            self._log(
+                "target_visual_recheck_confirmed_full_plan_requested",
+                sequence=output.job.sequence,
+                previous_loss_holds=previous_holds,
+                drift_m=drift_m,
+                drift_yaw_rad=drift_yaw,
+                visual_target_continuity=continuity,
+                visual_bearing=visual_bearing,
+                cached_plan_reuse_reason=reuse_reason,
+            )
+            return True
+
+        edge_direction = reliable_visual_recheck_direction(
+            visual_bearing,
+            route_direction=int(self.route_intent_direction),
+        )
+        cached_plan = self.target_visual_recheck_plan
+        cached_plan_still_valid = False
+        if cached_plan is not None:
+            cached_stationary, _, _ = self._stationary_since_snapshot(
+                cached_plan.job,
+                latest,
+            )
+            cached_plan_still_valid = bool(
+                cached_stationary
+                and now - cached_plan.job.snapshot_time
+                <= self.args.planner_timeout
+                and cached_plan.job.motion_authorized_at_snapshot
+                and cached_plan.job.interlock_generation
+                == self.interlock_generation
+                and cached_plan.job.route_index == self.route.index
+            )
+        if (
+            self.target_visual_recheck_count
+            >= TARGET_VISUAL_RECHECK_MIN_NEW_FRAMES
+            and not self.target_visual_recheck_step_used
+            and cached_plan is not None
+            and cached_plan_still_valid
+            and cached_plan.result is not None
+            and not bool(cached_plan.result.get("abstained", True))
+        ):
+            selected_actions = np.asarray(
+                cached_plan.result.get("selected_actions_h4", []),
+                dtype=np.float64,
+            )
+            source_action = (
+                selected_actions[0]
+                if selected_actions.ndim == 2 and len(selected_actions)
+                else np.asarray([], dtype=np.float64)
+            )
+            if source_action.shape == (3,) and np.isfinite(source_action).all():
+                source_heading = math.atan2(
+                    float(source_action[1]),
+                    float(source_action[0]),
+                )
+                source_yaw = float(source_action[2])
+                forward_route_direction, direction_compatible = (
+                    visual_recheck_forward_direction(
+                        source_heading,
+                        source_yaw,
+                        edge_direction=edge_direction,
+                        route_direction=int(self.route_intent_direction),
+                    )
+                )
+                action, arc_audit = bounded_target_loss_forward_action(
+                    source_action,
+                    planner_abstained=False,
+                    trusted_scale_ratio=trusted_scale,
+                    accumulated_distance_m=(
+                        self.target_visual_loss_forward_distance_m
+                    ),
+                    route_direction=forward_route_direction,
+                    far_step_limit_m=TARGET_VISUAL_RECHECK_FORWARD_STEP_M,
+                    far_total_limit_m=(
+                        self.target_visual_loss_forward_distance_m
+                        + TARGET_VISUAL_RECHECK_FORWARD_STEP_M
+                    ),
+                    approach_step_limit_m=(
+                        TARGET_VISUAL_RECHECK_FORWARD_STEP_M
+                    ),
+                    approach_total_limit_m=(
+                        self.target_visual_loss_forward_distance_m
+                        + TARGET_VISUAL_RECHECK_FORWARD_STEP_M
+                    ),
+                    continuous_arc_max_vx=(
+                        self.follower.config.continuous_forward_arc_max_vx
+                    ),
+                    continuous_arc_min_wz=(
+                        self.follower.config.drive_min_wz
+                    ),
+                    continuous_arc_turn_tolerance_rad=(
+                        self.follower.config.turn_tolerance_rad
+                    ),
+                    continuous_arc_drive_tolerance_m=(
+                        self.follower.config.drive_tolerance_m
+                    ),
+                )
+                if direction_compatible and action is not None:
+                    # The source is a model H1 that already passed the full
+                    # safety scorer. bounded_target_loss_forward_action adds
+                    # the unchanged near-target, curvature, route and distance
+                    # gates before shortening it to one 4 cm forward arc.
+                    arc_audit = dict(arc_audit)
+                    arc_audit["edge_direction_compatible"] = True
+                    arc_audit["edge_direction"] = edge_direction
+                    arc_audit["forward_route_direction"] = (
+                        forward_route_direction
+                    )
+                    self.target_visual_recheck_active = False
+                    self.target_visual_recheck_after = 0.0
+                    self.target_visual_recheck_count = 0
+                    self.target_visual_recheck_step_used = True
+                    self.target_visual_recheck_plan = None
+                    self.target_visual_loss_forward_distance_m += float(
+                        math.hypot(float(action[0]), float(action[1]))
+                    )
+                    self.pending_execution_actions.clear()
+                    self.execution_prefix_step = 1
+                    self.execution_prefix_audit = {
+                        "schema": "v70_directional_execution_prefix_v1",
+                        "enabled": True,
+                        "active": True,
+                        "reason": "target_visual_recheck_forward_view",
+                        "prefix_steps": 1,
+                        "source": "shortened_prevalidated_model_h1",
+                        "edge_direction": edge_direction,
+                        "continuous_arc_fit": arc_audit,
+                    }
+                    self.rolling_prefetch_after = now
+                    start = self.follower.start(action, latest, now)
+                    self.last_command = start
+                    if start.fault:
+                        self._latch_fault(
+                            "target_visual_recheck_forward_rejected:"
+                            f"{start.reason}"
+                        )
+                    else:
+                        self._reset_plan_hold_budget(
+                            "target_visual_recheck_forward_started"
+                        )
+                        self._log(
+                            "target_visual_recheck_forward_started",
+                            sequence=output.job.sequence,
+                            cached_sequence=cached_plan.job.sequence,
+                            edge_direction=edge_direction,
+                            forward_route_direction=forward_route_direction,
+                            execution_action=action.tolist(),
+                            source_action=source_action.tolist(),
+                            continuous_arc_fit=arc_audit,
+                            follower_phase=start.phase.value,
+                        )
+                    return True
+
+        exhausted = bool(
+            self.target_visual_recheck_count
+            >= TARGET_VISUAL_RECHECK_MAX_FRAMES
+        )
+        # Four new frames without a two-frame continuity confirmation are
+        # meaningful new evidence.  Permit one fresh end-to-end plan so its
+        # already-bounded H1 continuation can be reconsidered, then return to
+        # cheap probes if the unchanged visual gate still rejects it.
+        self.target_visual_recheck_active = not exhausted
+        self.target_visual_recheck_after = output.completed_time
+        if exhausted:
+            self.target_visual_recheck_count = 0
+            self.target_visual_recheck_plan = None
         self.next_plan_time = now
-        self._log("visual_recheck_requires_fresh_full_plan",
-                  sequence=output.job.sequence, stationary=stationary,
-                  drift_m=drift_m, drift_yaw_rad=drift_yaw)
+        self._log(
+            (
+                "target_visual_recheck_exhausted_full_plan_requested"
+                if exhausted
+                else "target_visual_recheck_waiting_for_new_frame"
+            ),
+            sequence=output.job.sequence,
+            recheck_count=self.target_visual_recheck_count,
+            maximum_recheck_frames=TARGET_VISUAL_RECHECK_MAX_FRAMES,
+            visual_target_continuity=continuity,
+            visual_bearing=visual_bearing,
+        )
         return True
 
     def _handle_plan_output(
@@ -4914,6 +5838,8 @@ class V70LiveNavNode(Node):
                     "deadband_yaw_rad": 0.06,
                 }
         summary = self.planner.summary(result)
+        if result.get("mirror_consensus") is not None:
+            summary["mirror_consensus"] = dict(result["mirror_consensus"])
         visual_bearing = result.get("visual_bearing", {})
         operator_visual_hint = result.get("operator_visual_hint") or {}
         operator_hint_visible = bool(
@@ -5112,6 +6038,24 @@ class V70LiveNavNode(Node):
                 **summary["taught_route_deviation_gate"],
             }
             self.last_plan_summary = summary
+            if self._start_last_valid_action_replay(
+                summary=summary,
+                latest=latest,
+                now=now,
+                interlock=bool(
+                    self.args.live
+                    and motion_interlock_allows_nonzero(
+                        stop_file=self.stop_file,
+                        arm_file=self.arm_file,
+                    )
+                ),
+                taught_path_active=bool(taught_path_audit.get("enabled")),
+            ):
+                self._log(
+                    "taught_route_deviation_replayed_last_valid",
+                    deviation=summary["taught_route_deviation_gate"],
+                )
+                return
             self._publish_zero()
             self.next_plan_time = now + self.args.retry_delay
             self._log(
@@ -5120,7 +6064,7 @@ class V70LiveNavNode(Node):
                 policy="operator_reposition_or_restart_required",
             )
             # A taught-route mismatch is recoverable in operator-stop-only
-            # outdoor runs: continue stationary replanning instead of converting a
+            # runs: keep replanning/replaying instead of converting a
             # transient visual/odom mismatch into a terminal stop.
             self._record_plan_hold(
                 "taught_route_deviation",
@@ -5679,6 +6623,15 @@ class V70LiveNavNode(Node):
                 self.target_visual_unconfirmed_motion_anchor_pose = None
                 self.target_visual_last_plan_continuity_allowed = False
                 self.target_visual_loss_holds += 1
+                if self._start_target_loss_forward_continuation(
+                    result=result,
+                    summary=summary,
+                    continuity=continuity,
+                    trusted_scale=trusted_scale,
+                    latest=latest,
+                    now=now,
+                ):
+                    return
                 continuation_audit = summary.get(
                     "target_loss_forward_continuation", {}
                 )
@@ -5924,6 +6877,15 @@ class V70LiveNavNode(Node):
             self._publish_zero()
             self.next_plan_time = now + self.args.retry_delay
             return
+        if bool(taught_path_audit.get("startup_relocalized")):
+            self.last_non_abstained_action = None
+            self.last_non_abstained_action_time = 0.0
+            self.last_non_abstained_action_repeats = 0
+            self._log(
+                "last_valid_action_cleared_after_route_relocalization",
+                matched_frame=taught_path_audit.get("matched_frame"),
+                progress_anchor=taught_path_audit.get("progress_anchor"),
+            )
         if bool(result["abstained"]):
             hold_exhausted = self._record_plan_hold(
                 "planner_abstained",
@@ -5932,6 +6894,27 @@ class V70LiveNavNode(Node):
                     or taught_path_audit.get("enabled")
                 ),
             )
+            if (
+                not hold_exhausted
+                and self._start_last_valid_action_replay(
+                    summary=summary,
+                    latest=latest,
+                    now=now,
+                    interlock=current_interlock,
+                    taught_path_active=bool(taught_path_audit.get("enabled")),
+                )
+            ):
+                return
+            if (
+                not hold_exhausted
+                and self._start_abstention_forward_reposition(
+                    summary=summary,
+                    latest=latest,
+                    now=now,
+                    interlock=current_interlock,
+                )
+            ):
+                return
             self._publish_zero()
             self.next_plan_time = now + self.args.retry_delay
             return
@@ -6259,12 +7242,32 @@ class V70LiveNavNode(Node):
                 prefix_audit=prefix_audit,
             )
             self._record_plan_hold("directional_prefix_not_realized")
+            if self._start_last_valid_action_replay(
+                summary=summary,
+                latest=latest,
+                now=now,
+                interlock=current_interlock,
+                taught_path_active=bool(taught_path_audit.get("enabled")),
+            ):
+                self._log(
+                    "directional_prefix_rejected_replayed_last_valid"
+                )
             return
-        # Public release: one freshly selected H1 per unique planning sequence.
-        # H2/H4 buffers, old H1 replay and synthesized gap motion are excluded.
-        execution_prefix = [np.asarray(result["selected_actions_h4"], dtype=np.float32)[0].copy()]
-        prefix_audit = {"enabled": True, "active": False, "prefix_steps": 1,
-                        "reason": "fresh_h1_only", "action_reuse": False}
+        if not self.action_reuse_enabled:
+            # fresh_h1: one freshly selected raw H1 per planning sequence.
+            execution_prefix = [
+                np.asarray(
+                    result["selected_actions_h4"],
+                    dtype=np.float32,
+                )[0].copy()
+            ]
+            prefix_audit = {
+                "enabled": True,
+                "active": False,
+                "prefix_steps": 1,
+                "reason": "fresh_h1_only",
+                "action_reuse": False,
+            }
         short_prefetch_allowed, short_prefetch_audit = (
             short_buffered_motion_prefetch_allowed(
                 execution_prefix,
@@ -6301,23 +7304,47 @@ class V70LiveNavNode(Node):
         self.settle_prefetch_after = None
         self.rolling_prefetch_after = now
         authorization = self.fresh_plan_gate.consume(
-            sequence=output.job.sequence, interlock=interlock,
-            abstained=bool(result["abstained"]), action=execution_action,
+            sequence=output.job.sequence,
+            interlock=interlock,
+            abstained=bool(result["abstained"]),
+            action=execution_action,
         )
         if not authorization.allowed:
+            self.pending_execution_actions = []
             self._publish_zero()
             self.next_plan_time = now + self.args.retry_delay
-            self._log("fresh_plan_rejected", sequence=output.job.sequence,
-                      reason=authorization.reason)
+            self._log(
+                "fresh_plan_rejected",
+                sequence=output.job.sequence,
+                reason=authorization.reason,
+            )
             return
         start = self.follower.start(execution_action, latest, now)
         self.last_command = start
         if start.fault:
-            # A fresh action rejected by the follower latches a stop.
+            # A fresh candidate can fail the final follower/safety contract
+            # even though an earlier H1 was accepted and already executed.
+            # Keep the robot moving with that last accepted action instead of
+            # latching a stop before the replay policy gets a chance to run.
+            if self._start_last_valid_action_replay(
+                summary=summary,
+                latest=latest,
+                now=now,
+                interlock=current_interlock,
+                taught_path_active=bool(taught_path_audit.get("enabled")),
+            ):
+                self._log(
+                    "selected_action_rejected_replayed_last_valid",
+                    rejected_reason=start.reason,
+                )
+                return
             self._latch_fault(
                 f"selected_action_rejected:{start.reason}"
             )
             return
+        self.last_non_abstained_action = execution_action.copy()
+        self.last_non_abstained_action_time = now
+        self.last_non_abstained_action_repeats = 0
         self._reset_plan_hold_budget("navigation_action_started")
         self._log(
             "action_started",
@@ -6739,13 +7766,58 @@ class V70LiveNavNode(Node):
             command = self._handoff_ready_plan_at_drive_endpoint(
                 command, latest, now, interlock,
             )
+            if should_continue_prefix_without_settle(
+                command,
+                pending_actions=len(self.pending_execution_actions),
+                interlock_allows_motion=interlock,
+                approach_mode=self.approach_mode,
+            ):
+                completed_step = self.execution_prefix_step
+                completed_progress_m = command.progress_m
+                next_action = self.pending_execution_actions.pop(0)
+                self.follower.reset("continuous_prefix_handoff")
+                self.execution_prefix_step += 1
+                self.rolling_prefetch_after = now
+                start = self.follower.start(next_action, latest, now)
+                if start.fault:
+                    self._latch_fault(
+                        "continuous_prefix_handoff_rejected:"
+                        f"{start.reason}"
+                    )
+                    return
+                # Re-evaluate immediately at the same fresh pose so the
+                # published command stays non-zero across this exact H4
+                # transition. Safe Bridge still applies all limits.
+                command = self.follower.update(
+                    latest,
+                    now,
+                    interlock_allows_motion=interlock,
+                    motion_applied=motion_applied,
+                )
+                self._log(
+                    "directional_prefix_continuous_handoff",
+                    completed_prefix_step=completed_step,
+                    completed_progress_m=completed_progress_m,
+                    execution_prefix_step=self.execution_prefix_step,
+                    execution_action=next_action.tolist(),
+                    remaining_prefix_steps=len(
+                        self.pending_execution_actions
+                    ),
+                    follower_phase=command.phase.value,
+                    follower_reason=command.reason,
+                )
             if (
                 INFLIGHT_FORWARD_BRIDGE_ENABLED
                 and command.phase is FollowerPhase.SETTLE
                 and command.reason == "drive_complete_settle_started"
                 and not self.pending_execution_actions
             ):
-                bridge_command = None
+                bridge_command = self._start_inflight_forward_bridge(
+                    command=command,
+                    latest=latest,
+                    now=now,
+                    motion_applied=motion_applied,
+                )
                 if bridge_command is not None:
                     command = bridge_command
             if self.planning_gap_bridge_active and command.enable_motion:
@@ -6754,6 +7826,55 @@ class V70LiveNavNode(Node):
                     vx=min(command.vx, INFLIGHT_FORWARD_BRIDGE_MAX_VX),
                     wz=0.0,
                     reason=f"{command.reason}:inflight_forward_bridge",
+                )
+            if (
+                (
+                    command.complete
+                    or (
+                        command.phase is FollowerPhase.SETTLE
+                        and command.reason
+                        == "drive_complete_settle_started"
+                    )
+                )
+                and interlock
+                and not self.pending_execution_actions
+                and not self.precision_goal_hold
+                and self.args.operator_stop_only
+                and self.plan_inflight
+                and self._start_last_valid_action_replay(
+                    summary=dict(self.last_plan_summary or {}),
+                    latest=latest,
+                    now=now,
+                    interlock=interlock,
+                    taught_path_active=bool(
+                        (self.last_plan_summary or {})
+                        .get("taught_path_guide", {})
+                        .get("enabled")
+                    ),
+                )
+            ):
+                # Do not publish the follower's endpoint zero while inference
+                # is still catching up.  Start and evaluate the accepted H1
+                # again in this same control tick, so Safe Bridge receives a
+                # continuous command.  Fresh plans can still replace it at a
+                # later endpoint; STOP/ARM, obstacles and sensor gates remain
+                # authoritative.
+                command = self.follower.update(
+                    latest,
+                    now,
+                    interlock_allows_motion=interlock,
+                    motion_applied=motion_applied,
+                )
+                self._log(
+                    "action_endpoint_last_valid_replay_started",
+                    execution_action=(
+                        self.last_non_abstained_action.tolist()
+                        if self.last_non_abstained_action is not None
+                        else None
+                    ),
+                    follower_phase=command.phase.value,
+                    follower_reason=command.reason,
+                    plan_inflight=bool(self.plan_inflight),
                 )
             self.last_command = command
             follower_evidence = self._maybe_log_follower_control(
@@ -6964,12 +8085,44 @@ class V70LiveNavNode(Node):
                             completion_reason=command.reason,
                             progress_m=command.progress_m,
                         )
-                self.pending_execution_actions.clear()
-                self.execution_prefix_step = 0
-                self.execution_prefix_audit = None
-                self.rolling_prefetch_after = None
-                self.follower.reset("ready_for_replan")
-                self.next_plan_time = now
+                elif (
+                    self.pending_execution_actions
+                    and interlock
+                ):
+                    next_action = self.pending_execution_actions.pop(0)
+                    self.follower.reset("directional_prefix_next")
+                    self.execution_prefix_step += 1
+                    self.rolling_prefetch_after = now
+                    start = self.follower.start(
+                        next_action,
+                        latest,
+                        now,
+                    )
+                    self.last_command = start
+                    if start.fault:
+                        self._latch_fault(
+                            "directional_prefix_rejected:"
+                            f"{start.reason}"
+                        )
+                        return
+                    self._log(
+                        "directional_prefix_step_started",
+                        execution_prefix_step=(
+                            self.execution_prefix_step
+                        ),
+                        execution_action=next_action.tolist(),
+                        remaining_prefix_steps=len(
+                            self.pending_execution_actions
+                        ),
+                        follower_phase=start.phase.value,
+                    )
+                else:
+                    self.pending_execution_actions.clear()
+                    self.execution_prefix_step = 0
+                    self.execution_prefix_audit = None
+                    self.rolling_prefetch_after = None
+                    self.follower.reset("ready_for_replan")
+                    self.next_plan_time = now
         else:
             self.safe_feedback_motion_applied = False
             self.last_command = FollowerCommand.zero(
@@ -7117,21 +8270,12 @@ def main() -> int:
 
         stage = "model_load"
         print("Loading persistent navigation models...")
-        shadow_recovery_value = os.environ.get(
-            "V70_ENABLE_SUPPORT_RECOVERY_SHADOW",
-            "0",
-        )
-        if shadow_recovery_value not in ("0", "1"):
-            raise ValueError(
-                "V70_ENABLE_SUPPORT_RECOVERY_SHADOW must be 0 or 1"
-            )
-        support_recovery_enabled = bool(
-            args.operator_stop_only
-            or (
-                not args.live
-                and shadow_recovery_value == "1"
-            )
-        )
+        # Previously enabled only for operator-stop-only live runs.
+        # Without it an all-rejected learned pool always ends in zero
+        # velocity; the recovery pool still passes the unchanged LTWM,
+        # selector, physical and execution gates. Enable it in every mode;
+        # --disable-support-recovery restores the old shadow behavior.
+        support_recovery_enabled = not bool(args.disable_support_recovery)
         persistent_planner_module.cem.ITERATIONS = int(
             args.cem_iterations
         )
@@ -7179,9 +8323,11 @@ def main() -> int:
                 "support_recovery_enabled": (
                     support_recovery_enabled
                 ),
-                "reference_intent_guard_enabled": (
-                    args.operator_stop_only
+                "reference_intent_guard_enabled": bool(
+                    args.operator_stop_only and not args.live
                 ),
+                "execution_policy": args.execution_policy,
+                "mirror_consensus": args.mirror_consensus,
                 "precision_contract": precision_contract,
             },
             indent=2,

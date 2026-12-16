@@ -26,6 +26,11 @@ SETTLE_PLAN_PREFETCH="${V70_SETTLE_PLAN_PREFETCH:-0}"
 ROLLING_PLAN_PREFETCH="${V70_ROLLING_PLAN_PREFETCH:-0}"
 ASYNC_PLAN_IMAGES="${V70_ASYNC_PLAN_IMAGES:-0}"
 PLANNER_ENTRYPOINT="${V70_PLANNER_ENTRYPOINT:-deploy/v70_go2_orin/v70_live_nav_fast.py}"
+# realrobot: real-robot execution layer; fresh_h1: public release.
+EXECUTION_POLICY="${V70_EXECUTION_POLICY:-realrobot}"
+SUPPORT_RECOVERY="${V70_SUPPORT_RECOVERY:-1}"
+MIRROR_CONSENSUS="${V70_MIRROR_CONSENSUS:-off}"
+ACTIVE_HISTORY_SCAN="${V70_ACTIVE_HISTORY_SCAN:-}"
 SENSOR_PREFLIGHT_DURATION_S="${V70_SENSOR_PREFLIGHT_DURATION_S:-10.0}"
 
 # Board-calibrated Go2 live actuation profile.  The V70 target action and all
@@ -58,6 +63,34 @@ if [[ "${AGGRESSIVE_NAV}" != "0" && "${AGGRESSIVE_NAV}" != "1" ]]; then
 fi
 if [[ "${ADAPTIVE_CEM}" != "0" && "${ADAPTIVE_CEM}" != "1" ]]; then
     echo "V70_ADAPTIVE_CEM must be 0 or 1" >&2
+    exit 2
+fi
+if [[ "${EXECUTION_POLICY}" != "realrobot" && \
+      "${EXECUTION_POLICY}" != "fresh_h1" ]]; then
+    echo "V70_EXECUTION_POLICY must be realrobot or fresh_h1" >&2
+    exit 2
+fi
+if [[ "${MIRROR_CONSENSUS}" != "off" && "${MIRROR_CONSENSUS}" != "consensus" && \
+      "${MIRROR_CONSENSUS}" != "fallback" ]]; then
+    echo "V70_MIRROR_CONSENSUS must be off, consensus or fallback" >&2
+    exit 2
+fi
+if [[ "${SUPPORT_RECOVERY}" != "0" && "${SUPPORT_RECOVERY}" != "1" ]]; then
+    echo "V70_SUPPORT_RECOVERY must be 0 or 1" >&2
+    exit 2
+fi
+# realrobot scans in automatic-arrival live runs; the public fresh-H1
+# launcher never scans. Operator-stop-only runs never scan.
+if [[ -z "${ACTIVE_HISTORY_SCAN}" ]]; then
+    if [[ "${EXECUTION_POLICY}" == "realrobot" ]]; then
+        ACTIVE_HISTORY_SCAN=1
+    else
+        ACTIVE_HISTORY_SCAN=0
+    fi
+fi
+if [[ "${ACTIVE_HISTORY_SCAN}" != "0" && \
+      "${ACTIVE_HISTORY_SCAN}" != "1" ]]; then
+    echo "V70_ACTIVE_HISTORY_SCAN must be 0 or 1" >&2
     exit 2
 fi
 if [[ "${FIXED_POOL_FAST_PATH}" != "0" && \
@@ -223,6 +256,19 @@ fi
 DRY_RUN="true"
 LIVE_FLAG=()
 SHADOW_ONCE_FLAG=()
+POLICY_FLAG=(--execution-policy "${EXECUTION_POLICY}"
+             --mirror-consensus "${MIRROR_CONSENSUS}")
+if [[ "${SUPPORT_RECOVERY}" == "0" ]]; then
+    POLICY_FLAG+=(--disable-support-recovery)
+fi
+if [[ -n "${V70_LAST_VALID_REPLAY_MAX_REPEATS:-}" ]]; then
+    POLICY_FLAG+=(--last-valid-replay-max-repeats \
+        "${V70_LAST_VALID_REPLAY_MAX_REPEATS}")
+fi
+if [[ -n "${V70_LAST_VALID_REPLAY_MAX_AGE_S:-}" ]]; then
+    POLICY_FLAG+=(--last-valid-replay-max-age \
+        "${V70_LAST_VALID_REPLAY_MAX_AGE_S}")
+fi
 if [[ "${MODE}" == "live" ]]; then
     DRY_RUN="false"
     # Operator-stop-only navigation uses endpoint history and bounded forward
@@ -236,6 +282,21 @@ if [[ "${MODE}" == "live" ]]; then
         --live-max-vx "${GO2_LIVE_MAX_VX}"
         --retry-delay "${V70_RETRY_DELAY:-0.10}"
     )
+    if [[ "${OPERATOR_STOP_ONLY}" != "1" && \
+          ( "${ACTIVE_HISTORY_SCAN}" == "1" || "${SCAN_ONLY}" == "1" ) ]]; then
+        LIVE_FLAG+=(
+            --active-history-scan
+            --scan-step-yaw-rad "${V70_SCAN_STEP_YAW_RAD:-0.12}"
+            --scan-pattern "${V70_SCAN_PATTERN:-adaptive_three}"
+            --scan-left-min-wz "${V70_SCAN_LEFT_MIN_WZ:-0.35}"
+            --scan-turn-arc-vx "${V70_SCAN_TURN_ARC_VX:-0.0}"
+            --scan-turn-arc-max-distance-m \
+                "${V70_SCAN_TURN_ARC_MAX_DISTANCE_M:-0.0}"
+            --scan-right-min-wz "${V70_SCAN_RIGHT_MIN_WZ:-0.35}"
+            --max-cumulative-scan-translation-m \
+                "${V70_MAX_CUMULATIVE_SCAN_TRANSLATION_M:-2.0}"
+        )
+    fi
     if [[ "${ADAPTIVE_CEM}" == "1" ]]; then
         LIVE_FLAG+=(
             --adaptive-cem
@@ -394,6 +455,7 @@ setsid "${V70_PYTHON}" "${PLANNER_ENTRYPOINT}" \
     --arm-file "${ARM_FILE}" \
     --ready-file "${READY_FILE}" \
     --output-dir "${OUTPUT_DIR}" \
+    "${POLICY_FLAG[@]}" \
     "${LIVE_FLAG[@]}" \
     "${SHADOW_ONCE_FLAG[@]}" \
     >"${OUTPUT_DIR}/planner.log" 2>&1 &

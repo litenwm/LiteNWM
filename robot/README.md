@@ -4,7 +4,7 @@
 
 本目录提供 CPU 执行策略测试、保存图像的正式规划、环境检查、资产安装和实机启动入口，调用 `deploy/v70_go2_orin/v70_live_nav_fast.py`。
 
-**每个新规划最多执行一次 H1。** 无有效新规划则零速；旧 H1 重放、H2/H4 缓冲、规划空档搭桥和旧动作视觉丢失继续运动已移除。视觉特征与 NoMaD 条件缓存仍保留。详见 [优化与边界](OPTIMIZATIONS.md)。改动后的执行策略没有新的实机成功率/时延测量，不能直接沿用原演示结果。
+**go2-v1 分支默认使用 `V70_EXECUTION_POLICY=realrobot`：** 恢复实机部署版本的执行层（门控 H2 与连续交接、连续弧线拟合、视觉转向、有上限的最近有效 H1 重放），并在所有模式启用封存 support recovery；模型权重与学习门控不变。设置 `V70_EXECUTION_POLICY=fresh_h1` 即回到 v1.0.0 公开策略：每个新规划最多执行一次 H1，无有效新规划则零速。改动内容与边界见 [go2-v1 说明](GO2_V1.md)；公开策略的优化与边界见 [OPTIMIZATIONS.md](OPTIMIZATIONS.md)。两种策略在本分支的形态都没有新的实机成功率/时延测量。
 
 ## 普通电脑测试
 
@@ -53,10 +53,10 @@ python robot/export_assets.py --backup-archive /path/LiteNWM_robot_code_weights_
 
 ```bash
 python robot/offline_plan.py --history h0.jpg h1.jpg h2.jpg h3.jpg --goal goal.jpg \
-  --poses poses.json --device cuda --cem-iterations 1 --output outputs/robot_plan.json
+  --poses poses.json --device cuda --cem-iterations 3 --output outputs/robot_plan.json
 ```
 
-可用 `--device cpu`，但大模型较慢。输出选择/拒绝、动作和计时，不发送运动指令。
+可用 `--device cpu`，但大模型较慢。输出选择/拒绝、动作和计时，不发送运动指令。默认与实机节点一致：启用封存 support recovery 和静止规划的拒绝后重采样；对照实验可加 `--no-support-recovery`、`--no-abstention-resample`。
 
 ## 板端环境与预检
 
@@ -87,7 +87,7 @@ python robot/preflight.py --assets --hardware --route /path/goal.json --mode sha
 bash robot/run_go2.bash shadow /path/goal.json
 ```
 
-shadow 取真实传感器、跑模型，桥和执行器保持 dry-run；STOP 必须存在、ARM 必须不存在。发布启动器不启用主动扫描运动。首次实机使用先检查感知、零速关停及物理停止控制。
+shadow 取真实传感器、跑模型，桥和执行器保持 dry-run；STOP 必须存在、ARM 必须不存在。`realrobot` 策略在自动到达 live 模式下启用主动扫描（`V70_ACTIVE_HISTORY_SCAN=0` 关闭），人工停止模式与 `fresh_h1` 不扫描。首次实机使用先检查感知、零速关停及物理停止控制。
 
 live 使用真实标定的自动到达，或明确由操作者终止。未标定单目标使用后者：
 
@@ -104,7 +104,7 @@ bash deploy/v70_go2_orin/disarm_v70_live.bash
 
 Ctrl+C 会关停；启动器不会自动 ARM 或移除 STOP。日志默认 `~/litenwm_runs/<UTC时间>`，可设置 `V70_OUTPUT_DIR`。ROS/CUDA/TensorRT 与本次无动作复用版本的实际运动需由接收方在机器狗上验收。
 
-常驻模型、内容缓存、固定池快速通道、条件 CEM、异步图片记录和人工停止模式下的零速 settle 预规划默认开启，自动到达模式关闭。运动中预规划、TF32、TensorRT 默认关闭，可按 `OPTIMIZATIONS.md` 启用。
+常驻模型、内容缓存、固定池快速通道、条件 CEM、异步图片记录和人工停止模式下的零速 settle 预规划默认开启，自动到达模式关闭。`realrobot` 另默认 CEM 3 轮、人工停止模式运动中预规划、TF32、TensorRT（缺引擎时回退 PyTorch）、`Move(0,0,0)` 步态保持、镜像回退（直接规划拒绝时规划左右镜像观测）、收紧的重放（4 次/10 s）和 aggressive navigation（视觉帧方向冲突不保持，动作停滞时重新规划而非结束导航）；`fresh_h1` 保持 v1.0.0 默认值。完整对照见 [GO2_V1.md](GO2_V1.md)。
 
 TensorRT 引擎不作为通用权重跨设备复制。`export_tensorrt_onnx.py` 提供原手工双线性 warp 的导出；在接收方 JetPack/TensorRT 构建、核对结果后设置 `V70_LTWM_TRT=1`。不可用或输出非法时回退当前规划的 PyTorch evaluator，不回退旧动作。
 

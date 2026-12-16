@@ -28,8 +28,9 @@ def script(path,text):
     path.write_bytes(text.encode());path.chmod(0o755);return str(path).replace('\\','/')
 
 
+@pytest.mark.parametrize('policy',['realrobot','fresh_h1'])
 @pytest.mark.parametrize('mode,manual',[('shadow',False),('live',False),('live',True)])
-def test_real_launcher_argv_is_valid_and_no_implicit_arm(tmp_path,mode,manual):
+def test_real_launcher_argv_is_valid_and_no_implicit_arm(tmp_path,mode,manual,policy):
     tools=tmp_path/'tools';tools.mkdir();log=tmp_path/'argv.log'
     fake_python=script(tools/'python.sh','''#!/usr/bin/env bash
 printf '%s\\037' "$@" > "$FAKE_ARGV_LOG.$$"
@@ -51,7 +52,11 @@ exit 0
         'V70_OPERATOR_STOP_ACK':'I_WILL_STOP_THE_ROBOT_MANUALLY' if manual else '',
         'V70_INTERFACE':'fake0','V70_ODOM_TOPIC':'/test/odom','V70_CLOUD_TOPIC':'/test/cloud',
         'FAKE_ARGV_LOG':str(log),'MSYS2_ARG_CONV_EXCL':'*',
+        'V70_EXECUTION_POLICY':policy,
     })
+    for name in ('V70_CEM_ITERATIONS','V70_ROLLING_PLAN_PREFETCH','V70_PLANNED_NEUTRAL_MOVE',
+                 'V70_AGGRESSIVE_NAV','V70_SUPPORT_RECOVERY','V70_ACTIVE_HISTORY_SCAN'):
+        env.pop(name,None)
     result=subprocess.run([bash_path(),str(ROOT/'robot/run_go2.bash'),mode,str(goal)],
                           cwd=ROOT,env=env,text=True,capture_output=True,timeout=15)
     assert result.returncode==0,(result.stdout,result.stderr)
@@ -61,13 +66,22 @@ exit 0
     assert planner[planner.index('--interface')+1]=='fake0'
     assert planner[planner.index('--odom-topic')+1]=='/test/odom'
     assert ('--live' in planner)==(mode=='live')
+    assert planner[planner.index('--execution-policy')+1]==policy
+    assert '--disable-support-recovery' not in planner
+    assert planner[planner.index('--mirror-consensus')+1]==('fallback' if policy=='realrobot' else 'off')
+    realrobot=policy=='realrobot'
     if mode=='live':
         assert '--async-plan-images' in planner and '--save-plan-images' in planner
         assert ('--operator-stop-only' in planner)==manual
+        assert planner[planner.index('--cem-iterations')+1]==('3' if realrobot else '1')
+        assert ('--rolling-plan-prefetch' in planner)==(realrobot and manual)
+        assert ('--aggressive-navigation' in planner)==realrobot
+        # realrobot scans only in automatic-arrival live runs.
+        assert ('--active-history-scan' in planner)==(realrobot and not manual)
     else:assert '--shadow-once' in planner
     executor=next(c for c in calls if c[0].endswith('motion_executor_v2.py'))
     assert 'interface:=fake0' in executor
-    assert 'planned_neutral_move:=false' in executor
+    assert ('planned_neutral_move:=true' if realrobot else 'planned_neutral_move:=false') in executor
     assert not arm.exists() and stop.exists()
     # Parse and validate the captured argv with the production implementation,
     # without importing ROS or instantiating any control client.

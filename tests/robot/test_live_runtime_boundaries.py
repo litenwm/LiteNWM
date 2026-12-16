@@ -82,6 +82,7 @@ def test_production_live_node_initializes_and_shuts_down(ros,tmp_path,monkeypatc
     (tmp_path/'STOP').touch()
     monkeypatch.setattr(sys,'argv',['v70_live_nav_fast.py','--route-manifest',str(routefile),
         '--live','--operator-stop-only','--cem-iterations','1','--live-max-vx','0.30',
+        '--execution-policy','fresh_h1',
         '--output-dir',str(tmp_path/'run'),
         '--stop-file',str(tmp_path/'STOP'),'--arm-file',str(tmp_path/'ARM'),
         '--ready-file',str(tmp_path/'READY')])
@@ -156,6 +157,76 @@ def test_production_live_node_initializes_and_shuts_down(ros,tmp_path,monkeypatc
         assert not node.target_visual_recheck_active and not node.follower.active
         assert node.fresh_plan_gate.last_consumed_sequence==0
         assert node.cmd_publisher.messages[-1].linear.x==0.
+    finally:
+        node.shutdown();node.destroy_node()
+    assert (tmp_path/'STOP').exists()
+
+
+def test_realrobot_policy_replays_one_accepted_h1_within_its_bound(ros,tmp_path,monkeypatch):
+    nav=ros.nav
+    goal=tmp_path/'goal.jpg';Image.new('RGB',(64,64),(10,20,30)).save(goal)
+    route_data=json.loads((ROOT/'robot/goal.example.json').read_text(encoding='utf-8'))
+    route_data['goals'][0]['image']=str(goal);routefile=tmp_path/'goal.json';routefile.write_text(json.dumps(route_data))
+    (tmp_path/'STOP').touch()
+    monkeypatch.setattr(sys,'argv',['v70_live_nav_fast.py','--route-manifest',str(routefile),
+        '--live','--operator-stop-only','--cem-iterations','1','--live-max-vx','0.30',
+        '--execution-policy','realrobot','--last-valid-replay-max-repeats','1',
+        '--output-dir',str(tmp_path/'run'),
+        '--stop-file',str(tmp_path/'STOP'),'--arm-file',str(tmp_path/'ARM'),
+        '--ready-file',str(tmp_path/'READY')])
+    args=nav.parse_args();nav.validate_args(args)
+    route=nav.RouteManifest.load(routefile,require_calibrated=False)
+    planner=SimpleNamespace(load_timings_ms={},summary=lambda result:dict(result))
+    node=nav.V70LiveNavNode(args=args,planner=planner,camera=Camera(nav),route=route)
+    try:
+        assert node.action_reuse_enabled
+        node.odom.append(Odometry())
+        (tmp_path/'ARM').touch();(tmp_path/'STOP').unlink()
+        node.ready=True;node.last_interlock=True;node.interlock_generation=1
+        def fill_pose(x):
+            node.odom.samples.clear();now=time.monotonic()
+            for i in range(6):node.odom.samples.append(nav.PoseSample(now-(5-i)*.2,x,0.,0.))
+        def make_output(sequence,abstained,x=0.):
+            now=time.monotonic();images=tuple(node.camera.images)
+            action=np.array([.12,0.,0.],dtype=np.float32)
+            actions=np.tile(action,(4,1)) if not abstained else np.zeros((4,3),dtype=np.float32)
+            result={'abstained':abstained,'selection_reason':'finite_safe_fixed_pool',
+                'selected_first_action':actions[0], 'selected_actions_h4':actions,
+                'dino':{'current_goal_cosine_distance':.7},'nomad':{'temporal_distance':15.}}
+            def summary(r):
+                return {'abstained':r['abstained'],'selection_reason':r['selection_reason'],
+                    'selected_first_action':r['selected_first_action'].tolist(),
+                    'selected_actions_h4':r['selected_actions_h4'].tolist(),
+                    'selected_waypoints_h4_m':np.cumsum(r['selected_actions_h4'][:,:2],axis=0).tolist()}
+            node.planner.summary=summary
+            job=nav.PlanningJob(sequence=sequence,route_index=0,goal_name='your-target',
+                goal_path=goal,goal_sha256=nav.sha256_file(goal),observations=images,
+                image_sha256=('0','1','2','3'),poses=tuple(node.odom.samples)[-4:],
+                visual_observations=images,visual_image_sha256=('0','1','2','3'),
+                visual_poses=tuple(node.odom.samples)[-4:],history_source='fresh_endpoint',
+                snapshot_time=now-.005,snapshot_pose=nav.Pose2D(now-.005,x,0.,0.),
+                interlock_generation=1,motion_authorized_at_snapshot=True,
+                route_intent_direction=0,operator_visual_hint=None,operator_direction_prior=0,
+                settle_prefetch=False,motion_prefetch=False)
+            return nav.PlanningOutput(job=job,result=result,completed_time=now)
+        fill_pose(0.)
+        node._handle_plan_output(make_output(0,False),time.monotonic())
+        assert node.follower.active, node.last_plan_summary
+        assert node.fresh_plan_gate.last_consumed_sequence==0
+        # One abstention replays the accepted H1 once; it is not a new plan.
+        node.follower.reset('verified_endpoint')
+        fill_pose(.12)
+        node._handle_plan_output(make_output(1,True,.12),time.monotonic())
+        replay=node.last_plan_summary['last_valid_action_replay']
+        assert replay['allowed'] and replay['max_repeats']==1, replay
+        assert node.follower.active
+        assert node.fresh_plan_gate.last_consumed_sequence==0
+        # The configured bound is exhausted on the next abstention.
+        node.follower.reset('verified_endpoint')
+        node._handle_plan_output(make_output(2,True,.12),time.monotonic())
+        replay=node.last_plan_summary['last_valid_action_replay']
+        assert not replay['allowed'] and replay['reason']=='repeat_limit_exhausted', replay
+        assert node.fresh_plan_gate.last_consumed_sequence==0
     finally:
         node.shutdown();node.destroy_node()
     assert (tmp_path/'STOP').exists()
