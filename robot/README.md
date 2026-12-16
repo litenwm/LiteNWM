@@ -6,6 +6,8 @@
 
 **go2-v1 分支默认使用 `V70_EXECUTION_POLICY=realrobot`：** 恢复实机部署版本的执行层（门控 H2 与连续交接、连续弧线拟合、视觉转向、有上限的最近有效 H1 重放），并在所有模式启用封存 support recovery；模型权重与学习门控不变。设置 `V70_EXECUTION_POLICY=fresh_h1` 即回到 v1.0.0 公开策略：每个新规划最多执行一次 H1，无有效新规划则零速。改动内容与边界见 [go2-v1 说明](GO2_V1.md)；公开策略的优化与边界见 [OPTIMIZATIONS.md](OPTIMIZATIONS.md)。两种策略在本分支的形态都没有新的实机成功率/时延测量。
 
+[长程导航与示教路线打包](LONG_ROUTE.md) 使用独立入口 `robot/run_long_route.bash`，保留人工停止。
+
 ## 普通电脑测试
 
 按根 README 安装核心环境后：

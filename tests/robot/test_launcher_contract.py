@@ -28,9 +28,12 @@ def script(path,text):
     path.write_bytes(text.encode());path.chmod(0o755);return str(path).replace('\\','/')
 
 
-@pytest.mark.parametrize('policy',['realrobot','fresh_h1'])
-@pytest.mark.parametrize('mode,manual',[('shadow',False),('live',False),('live',True)])
-def test_real_launcher_argv_is_valid_and_no_implicit_arm(tmp_path,mode,manual,policy):
+@pytest.mark.parametrize('mode,manual,policy,long_route', [
+    (mode, manual, policy, False)
+    for mode, manual in [('shadow', False), ('live', False), ('live', True)]
+    for policy in ['realrobot', 'fresh_h1']
+] + [('shadow', False, 'realrobot', True), ('live', True, 'realrobot', True)])
+def test_real_launcher_argv_is_valid_and_no_implicit_arm(tmp_path,mode,manual,policy,long_route):
     tools=tmp_path/'tools';tools.mkdir();log=tmp_path/'argv.log'
     fake_python=script(tools/'python.sh','''#!/usr/bin/env bash
 printf '%s\\037' "$@" > "$FAKE_ARGV_LOG.$$"
@@ -53,11 +56,18 @@ exit 0
         'V70_INTERFACE':'fake0','V70_ODOM_TOPIC':'/test/odom','V70_CLOUD_TOPIC':'/test/cloud',
         'FAKE_ARGV_LOG':str(log),'MSYS2_ARG_CONV_EXCL':'*',
         'V70_EXECUTION_POLICY':policy,
+        'V70_STARTUP_ALIGNMENT':'1' if manual and policy=='realrobot' else '0',
     })
     for name in ('V70_CEM_ITERATIONS','V70_ROLLING_PLAN_PREFETCH','V70_PLANNED_NEUTRAL_MOVE',
                  'V70_AGGRESSIVE_NAV','V70_SUPPORT_RECOVERY','V70_ACTIVE_HISTORY_SCAN'):
         env.pop(name,None)
-    result=subprocess.run([bash_path(),str(ROOT/'robot/run_go2.bash'),mode,str(goal)],
+    for key in ('V70_LONG_ROUTE', 'V70_MIRROR_CONSENSUS', 'V70_SETTLE_PLAN_PREFETCH'):
+        env.pop(key,None)
+    if long_route:
+        env.pop('V70_STARTUP_ALIGNMENT')
+        env.pop('V70_OPERATOR_STOP_ONLY')
+    launcher='run_long_route.bash' if long_route else 'run_go2.bash'
+    result=subprocess.run([bash_path(),str(ROOT/'robot'/launcher),mode,str(goal)],
                           cwd=ROOT,env=env,text=True,capture_output=True,timeout=15)
     assert result.returncode==0,(result.stdout,result.stderr)
     calls=[line.rstrip('\x1f').split('\x1f') for file in tmp_path.glob('argv.log.*')
@@ -67,14 +77,16 @@ exit 0
     assert planner[planner.index('--odom-topic')+1]=='/test/odom'
     assert ('--live' in planner)==(mode=='live')
     assert planner[planner.index('--execution-policy')+1]==policy
+    assert ('--long-route' in planner)==long_route
+    assert ('--startup-alignment' in planner)==(long_route or (manual and policy=='realrobot'))
     assert '--disable-support-recovery' not in planner
-    assert planner[planner.index('--mirror-consensus')+1]==('fallback' if policy=='realrobot' else 'off')
+    assert planner[planner.index('--mirror-consensus')+1]==('consensus' if long_route else 'fallback' if policy=='realrobot' else 'off')
     realrobot=policy=='realrobot'
     if mode=='live':
         assert '--async-plan-images' in planner and '--save-plan-images' in planner
         assert ('--operator-stop-only' in planner)==manual
         assert planner[planner.index('--cem-iterations')+1]==('3' if realrobot else '1')
-        assert ('--rolling-plan-prefetch' in planner)==(realrobot and manual)
+        assert ('--rolling-plan-prefetch' in planner)==(realrobot and manual and not long_route)
         assert ('--aggressive-navigation' in planner)==realrobot
         # realrobot scans only in automatic-arrival live runs.
         assert ('--active-history-scan' in planner)==(realrobot and not manual)

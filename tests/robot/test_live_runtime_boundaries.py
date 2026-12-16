@@ -162,7 +162,8 @@ def test_production_live_node_initializes_and_shuts_down(ros,tmp_path,monkeypatc
     assert (tmp_path/'STOP').exists()
 
 
-def test_realrobot_policy_replays_one_accepted_h1_within_its_bound(ros,tmp_path,monkeypatch):
+@pytest.mark.parametrize("startup", [False, True])
+def test_realrobot_replay_bound_excludes_startup_arcs(ros,tmp_path,monkeypatch,startup):
     nav=ros.nav
     goal=tmp_path/'goal.jpg';Image.new('RGB',(64,64),(10,20,30)).save(goal)
     route_data=json.loads((ROOT/'robot/goal.example.json').read_text(encoding='utf-8'))
@@ -171,6 +172,7 @@ def test_realrobot_policy_replays_one_accepted_h1_within_its_bound(ros,tmp_path,
     monkeypatch.setattr(sys,'argv',['v70_live_nav_fast.py','--route-manifest',str(routefile),
         '--live','--operator-stop-only','--cem-iterations','1','--live-max-vx','0.30',
         '--execution-policy','realrobot','--last-valid-replay-max-repeats','1',
+        *(['--startup-alignment'] if startup else []),
         '--output-dir',str(tmp_path/'run'),
         '--stop-file',str(tmp_path/'STOP'),'--arm-file',str(tmp_path/'ARM'),
         '--ready-file',str(tmp_path/'READY')])
@@ -193,6 +195,10 @@ def test_realrobot_policy_replays_one_accepted_h1_within_its_bound(ros,tmp_path,
             result={'abstained':abstained,'selection_reason':'finite_safe_fixed_pool',
                 'selected_first_action':actions[0], 'selected_actions_h4':actions,
                 'dino':{'current_goal_cosine_distance':.7},'nomad':{'temporal_distance':15.}}
+            # Even if a stale or injected result contains a cue, the switch
+            # and all execution checks must still apply.
+            result['visual_bearing'] = dict(valid=False, reason='insufficient_unique_endpoint_frames')
+            result['startup_alignment'] = dict(valid=True, bearing_rad=-.45)
             def summary(r):
                 return {'abstained':r['abstained'],'selection_reason':r['selection_reason'],
                     'selected_first_action':r['selected_first_action'].tolist(),
@@ -213,6 +219,22 @@ def test_realrobot_policy_replays_one_accepted_h1_within_its_bound(ros,tmp_path,
         node._handle_plan_output(make_output(0,False),time.monotonic())
         assert node.follower.active, node.last_plan_summary
         assert node.fresh_plan_gate.last_consumed_sequence==0
+        if startup:
+            assert node.startup_target is not None
+            assert node.last_non_abstained_action is None
+            assert node.pending_execution_actions == []
+            assert node.rolling_prefetch_after is None
+            audit=node.last_plan_summary['autonomous_visual_turn_override']
+            assert audit['source']=='startup_alignment' and audit['active']
+            assert -.271 < audit['execution_action'][2] < -.08
+            node.follower.reset('verified_endpoint')
+            fill_pose(.12)
+            node._handle_plan_output(make_output(1,True,.12),time.monotonic())
+            assert node.startup_target is None
+            assert not node.follower.active
+            assert node.fresh_plan_gate.last_consumed_sequence==0
+            return
+        assert node.startup_target is None
         # One abstention replays the accepted H1 once; it is not a new plan.
         node.follower.reset('verified_endpoint')
         fill_pose(.12)
@@ -230,3 +252,49 @@ def test_realrobot_policy_replays_one_accepted_h1_within_its_bound(ros,tmp_path,
     finally:
         node.shutdown();node.destroy_node()
     assert (tmp_path/'STOP').exists()
+
+
+def test_portable_route_follows_geometry_regardless_of_frame_numbers(ros, tmp_path):
+    nav = ros.nav
+    frames = tmp_path / "path_frames"
+    frames.mkdir()
+    # The index that used to select a fixed junction must behave like any other.
+    names = []
+    rows = []
+    for i, number in enumerate((0, 23, 46, 69, 92, 115, 138)):
+        name = f"frame_{number:06d}.jpg"
+        Image.new('RGB', (64, 64), (25*i, 40, 50)).save(frames/name)
+        names.append(name)
+        rows.append(dict(kind='frame', index=number, pose=dict(x_m=float(i), y_m=0., yaw_rad=0.)))
+    (tmp_path/'frames.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
+    guide = nav.TaughtPathGuide(tmp_path, names, portable=True)
+    current = Image.new("RGB", (64, 64))
+    for i in range(6):
+        _, audit = guide.select(current, nav.Pose2D(float(i), float(i), 0., 0.))
+        assert audit['planning_goal_frame'] == (i+1)*23
+        assert audit['route_intent_direction'] == 0
+        assert not audit['junction_landmark_relocalized']
+        assert audit['terminal_anchor_active'] == (i == 5)
+
+
+def test_long_route_startup_is_local_to_each_anchor(ros):
+    nav = ros.nav
+    node = SimpleNamespace(args=SimpleNamespace(long_route=True, startup_alignment=True),
+                           action_reuse_enabled=True)
+    job = SimpleNamespace(sequence=21, route_index=0, operator_visual_hint=None,
+                          operator_direction_prior=0, motion_prefetch=False, settle_prefetch=False,
+                          goal_sha256='end', image_sha256=('latest',), interlock_generation=1)
+    guide = dict(enabled=True, route_intent_trusted=True,
+                 odometry_progress=dict(trusted=True), route_intent_mode='future_path_tangent',
+                 progress_anchor=2, planning_goal_anchor=3, terminal_anchor_active=False,
+                 route_intent_direction=1, route_intent_forward_m=.9,
+                 route_intent_left_m=.3, route_intent_yaw_change_rad=.27)
+    allowed = nav.V70LiveNavNode._startup_alignment_allowed
+    previous = nav.StartupTarget(.3, 'end', 'old', 1, sequence=20, anchor=2)
+    assert not allowed(node, job, {}, previous, guide, first=False)
+    assert allowed(node, job, {}, None, guide, first=True)
+    job.motion_prefetch = True
+    assert not allowed(node, job, {}, None, guide, first=True)
+    job.motion_prefetch = False
+    job.operator_direction_prior = -1
+    assert not allowed(node, job, {}, None, guide, first=True)

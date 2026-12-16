@@ -49,7 +49,12 @@ def check_route(path: Path, mode: str) -> list[str]:
         route = RouteManifest.load(path, require_calibrated=(
             mode == "live" and os.environ.get("V70_OPERATOR_STOP_ONLY", "0") != "1"))
         if len(route.goals) != 1: errors.append("Public runner requires one image goal")
-        # The node still checks calibration/explicit manual-stop authorization.
+        else:
+            from v70_long_route import check_package
+            long_route = os.environ.get("V70_LONG_ROUTE") == "1"
+            check_package(path, route.goals[0].image, required=long_route)
+            if long_route and os.environ.get("V70_EXECUTION_POLICY", "realrobot") != "realrobot":
+                errors.append("Long routes require the realrobot execution policy")
     except Exception as e:
         errors.append("Invalid route: " + str(e))
     return errors

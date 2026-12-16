@@ -258,6 +258,12 @@ LIVE_FLAG=()
 SHADOW_ONCE_FLAG=()
 POLICY_FLAG=(--execution-policy "${EXECUTION_POLICY}"
              --mirror-consensus "${MIRROR_CONSENSUS}")
+if [[ "${V70_LONG_ROUTE:-0}" == "1" ]]; then
+    POLICY_FLAG+=(--long-route)
+fi
+if [[ "${V70_STARTUP_ALIGNMENT:-0}" == "1" ]]; then
+    POLICY_FLAG+=(--startup-alignment)
+fi
 if [[ "${SUPPORT_RECOVERY}" == "0" ]]; then
     POLICY_FLAG+=(--disable-support-recovery)
 fi

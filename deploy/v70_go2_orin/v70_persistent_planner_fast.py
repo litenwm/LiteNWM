@@ -791,6 +791,18 @@ class PersistentV70Planner:
                 synchronized_elapsed_ms(self.device, started_ns)
             )
 
+    @torch.inference_mode()
+    def startup_similarities(self, observation, goal_image) -> np.ndarray:
+        """Compare native spatial patches before the world-model adapter."""
+        pair = torch.stack([preprocess_pil(im) for im in (observation, goal_image)])
+        pixels = torch.cat((pair, pair.flip(-1))).to(self.device)
+        hidden = self.dino_backbone(pixel_values=pixels).last_hidden_state
+        patches = extract_dinov3_patch_tokens(hidden).float()
+        patches = torch.nn.functional.normalize(
+            patches - patches.mean(dim=1, keepdim=True), dim=-1
+        )
+        return torch.bmm(patches[1::2], patches[::2].transpose(1, 2)).cpu().numpy()
+
     def encode_dino(
         self,
         observations: Sequence[Image.Image],

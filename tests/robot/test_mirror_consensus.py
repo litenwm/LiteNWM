@@ -86,3 +86,16 @@ def test_directional_context_is_never_mirrored():
                                     poses=poses, mode="consensus", **{key: value})
         assert len(planner.calls) == 1, key
         assert out["mirror_consensus"]["skipped_for_directional_context"] == [key]
+
+
+def test_long_route_mirrors_only_unsigned_support():
+    im = Image.new("RGB", (16, 16))
+    poses = [PoseSample(i, 0., 0., 0.) for i in range(4)]
+    for direction in (-1, 0, 1):
+        planner = FakePlanner(dict(ABSTAIN), selection(0., .1, -.2))
+        result = plan_mirror_consensus(
+            planner, mode='consensus', observations=[im]*4, goal_image=im,
+            poses=poses, neutral_taught_route=True, route_intent_direction=direction,
+            allow_taught_path_support_recovery=True)
+        assert result["mirror_consensus"]["mirrored_evaluated"] == (direction == 0)
+        assert len(planner.calls) == (1 if direction else 2)

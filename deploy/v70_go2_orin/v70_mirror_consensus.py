@@ -23,7 +23,7 @@ MODES = ("off", "consensus", "fallback")
 _ACTION_KEYS = ("selected_actions_h4", "selected_first_action",
                 "fixed_pool_candidate_first_action")
 _WAYPOINT_KEYS = ("selected_waypoints",)
-_SCALAR_KEYS = ("fixed_pool_candidate_endpoint_y_m", "route_intent_direction")
+_SCALAR_KEYS = ("fixed_pool_candidate_endpoint_y_m", "route_intent_direction", "visual_direction")
 # Directional context that would have to be reflected as well; when any is
 # present the planner is called once, exactly as without mirror consensus.
 _DIRECTIONAL_KWARGS = ("route_intent_direction", "strict_route_intent",
@@ -99,6 +99,7 @@ def choose(direct: dict[str, Any], reflected: dict[str, Any] | None,
 def plan_mirror_consensus(planner: Any, *, observations: Sequence[Image.Image],
                           goal_image: Image.Image, poses: Sequence[Any],
                           mode: str = "consensus",
+                          neutral_taught_route: bool = False,
                           **kwargs: Any) -> dict[str, Any]:
     """Run ``planner.plan`` with optional mirror consensus.
 
@@ -110,6 +111,10 @@ def plan_mirror_consensus(planner: Any, *, observations: Sequence[Image.Image],
     direct = planner.plan(observations=observations, goal_image=goal_image,
                           poses=poses, **kwargs)
     directional = [k for k in _DIRECTIONAL_KWARGS if kwargs.get(k)]
+    # Support pool authorization carries no sign. Only the explicit long-route
+    # profile may mirror it, with the same authorization in both worlds.
+    if neutral_taught_route and directional == ["allow_taught_path_support_recovery"]:
+        directional = []
     if mode == "off" or directional or (
             mode == "fallback" and not bool(direct.get("abstained", True))):
         result, audit = choose(direct, None, mode)

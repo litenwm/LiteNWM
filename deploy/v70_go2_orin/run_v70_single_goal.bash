@@ -10,9 +10,8 @@ if [[ "${MODE}" != "shadow" && "${MODE}" != "live" ]]; then
     exit 2
 fi
 
-# v70_live_nav.py rejects manifests containing zero or multiple goals. This
-# wrapper is the only supported V4 user entry point; long-range routing stays
-# disabled until it is separately designed and validated.
+# Both profiles use one terminal image. With --long-route the fast node
+# selects intermediate images from a validated teach recording.
 # Keep the precision scan main-method-only. Baseline launchers call the shared
 # run_v70_closed_loop.bash directly and therefore retain their own behavior.
 export V70_SCAN_PATTERN="${V70_SCAN_PATTERN:-symmetric_compact}"

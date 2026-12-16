@@ -121,6 +121,14 @@ from v70_scan_annotation import (
     scan_annotation_required,
 )
 from v70_unitree_camera_worker import jpeg_structure_error
+from v70_long_route import MAX_ANCHORS, check_package
+from v70_startup_alignment import (
+    taught_turn_limit,
+    StartupTarget,
+    alignment_yaw,
+    startup_bearing,
+    visual_allows_alignment,
+)
 from v70_visual_bearing import (
     estimate_goal_visual_bearing,
     unresolved_frame_direction_conflict,
@@ -643,11 +651,13 @@ class TaughtPathGuide:
         source_teach_run: Path,
         anchor_frames: list[str] | tuple[str, ...] | None = None,
         straight_corridors: list[list[int]] | tuple[tuple[int, int], ...] | None = None,
+        *, portable: bool = False,
     ) -> None:
+        self.portable = portable
         source_teach_run = source_teach_run.expanduser().resolve()
         frame_dir = source_teach_run / "path_frames"
         all_paths = sorted(frame_dir.glob("frame_*.jpg"))
-        if len(all_paths) < 4:
+        if len(all_paths) < (2 if portable else 4):
             raise RuntimeError(
                 f"taught path has too few frames: {frame_dir}"
             )
@@ -659,9 +669,10 @@ class TaughtPathGuide:
         else:
             if not isinstance(anchor_frames, (list, tuple)):
                 raise RuntimeError("taught_path_anchor_frames must be a list")
-            if not 2 <= len(anchor_frames) <= 12:
+            limit = MAX_ANCHORS if portable else 12
+            if not 2 <= len(anchor_frames) <= limit:
                 raise RuntimeError(
-                    "explicit taught path must contain 2 to 12 anchors"
+                    f"explicit taught path must contain 2 to {limit} anchors"
                 )
             selected = []
             for entry in anchor_frames:
@@ -888,7 +899,10 @@ class TaughtPathGuide:
             for row in self._teach_pose_rows
             if (
                 row[0] >= self._odometry_progress_frame - 8
-                and row[0] <= self._odometry_progress_frame + 24
+                and (
+                    row[4] <= self._odometry_progress_arc_m + 2.0
+                    if self.portable else row[0] <= self._odometry_progress_frame + 24
+                )
             )
         ]
         nearest = min(
@@ -1064,6 +1078,7 @@ class TaughtPathGuide:
         junction_relocalization_source: str | None = None
         if (
             current_pose is not None
+            and not self.portable
             and self._odometry_progress_frame < OUTDOOR_JUNCTION_LANDMARK_FRAME
             and OUTDOOR_JUNCTION_LANDMARK_FRAME in self.frame_numbers
         ):
@@ -1236,6 +1251,8 @@ def suppress_terminal_bearing_during_taught_path(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--route-manifest", required=True, type=Path)
+    parser.add_argument("--long-route", action="store_true",
+                        help="Follow a packaged teach recording with local image goals.")
     parser.add_argument("--interface", default="enP8p1s0")
     parser.add_argument("--odom-topic", default="/utlidar/robot_odom")
     parser.add_argument("--cmd-topic", default="/nav/cmd_vel_raw")
@@ -1295,6 +1312,10 @@ def parse_args() -> argparse.Namespace:
             "learned candidates are all rejected (enabled in every mode "
             "by default; the recovery pool still passes every gate)"
         ),
+    )
+    parser.add_argument(
+        "--startup-alignment", action="store_true",
+        help="Experimental patch-based steering on fresh manual-stop realrobot starts.",
     )
     parser.add_argument(
         "--mirror-consensus",
@@ -1605,6 +1626,11 @@ def validate_args(args: argparse.Namespace) -> None:
         value = float(getattr(args, name))
         if not math.isfinite(value) or value <= 0.0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if args.long_route:
+        if args.execution_policy != "realrobot" or (args.live and not args.operator_stop_only):
+            raise ValueError("long routes require realrobot and manual stopping in live mode")
+        if args.rolling_plan_prefetch or args.settle_plan_prefetch or args.scan_only:
+            raise ValueError("long routes require stationary replanning without scan-only")
     if args.operator_stop_only and not args.live:
         raise ValueError("--operator-stop-only requires --live")
     if args.execution_policy not in ("realrobot", "fresh_h1"):
@@ -2223,6 +2249,14 @@ class V70LiveNavNode(Node):
         self.planner = planner
         self.camera = camera
         self.route = RouteProgress(route)
+        self.long_guide = None
+        self.active_anchor: int | None = None
+        if args.long_route:
+            goal = self.route.current.image
+            anchors = check_package(args.route_manifest, goal, required=True)
+            self.long_guide = TaughtPathGuide(goal.parent, anchors, portable=True)
+            self.long_goal_sha = sha256_file(goal)
+            self.long_anchor_hashes = tuple(sha256_file(p) for p in self.long_guide.paths)
         self.goal_supervisor = goal_supervisor_for(
             self.route.current,
             max_evidence_age_s=args.planner_timeout,
@@ -2395,6 +2429,7 @@ class V70LiveNavNode(Node):
         self.worker.start()
 
         self.plan_sequence = 0
+        self.startup_target: StartupTarget | None = None
         self.plan_inflight = False
         self.inflight_plan_sequence: int | None = None
         self.inflight_plan_settle_prefetch = False
@@ -2848,7 +2883,11 @@ class V70LiveNavNode(Node):
             "route_id": self.route.manifest.route_id,
             "route_index": self.route.index,
             "route_goal": self.route.current.name,
-            "route_final": self.route.is_final,
+            "route_final": self.route.is_final and (
+                not self.long_guide or self.active_anchor == len(self.long_guide.paths) - 1
+            ),
+            "long_route": self.args.long_route,
+            "planning_goal_anchor": self.active_anchor,
             "route_complete": self.route.complete,
             "route_intent_direction": self.route_intent_direction,
             "route_intent_endpoint_y_m": self.route_intent_endpoint_y_m,
@@ -3939,6 +3978,29 @@ class V70LiveNavNode(Node):
             visual_recheck_only=job.visual_recheck_only,
         )
 
+    def _startup_alignment_allowed(
+        self, job: PlanningJob, visual: dict, prior: StartupTarget | None,
+        guide: dict, *, first: bool,
+    ) -> bool:
+        if not (
+            self.args.startup_alignment and self.action_reuse_enabled
+            and job.route_index == 0 and not (job.motion_prefetch or job.settle_prefetch)
+            and not (job.operator_visual_hint or job.operator_direction_prior)
+        ):
+            return False
+        if self.args.long_route:
+            if not first and not (prior and prior.can_continue(job, guide["planning_goal_anchor"])):
+                return False
+            if taught_turn_limit(guide) is None:
+                return False
+            return (not guide["terminal_anchor_active"]
+                    or visual_allows_alignment(visual, continuing=not first))
+        return bool(
+            self.args.live and self.args.operator_stop_only and not job.route_intent_direction
+            and (job.sequence == 0 or (prior and prior.can_continue(job)))
+            and visual_allows_alignment(visual, continuing=job.sequence == 1)
+        )
+
     def _planning_worker(self) -> None:
         recovery_visual_direction = 0
         recovery_visual_streak = 0
@@ -3956,6 +4018,8 @@ class V70LiveNavNode(Node):
             if job is None:
                 return
             try:
+                if self.long_guide and job.goal_sha256 != self.long_goal_sha:
+                    raise RuntimeError("long route goal changed during navigation")
                 goal_key = (str(job.goal_path), job.goal_sha256)
                 if cached_goal_key != goal_key or cached_goal_image is None:
                     if sha256_file(job.goal_path) != job.goal_sha256:
@@ -3975,6 +4039,20 @@ class V70LiveNavNode(Node):
                     "enabled": False,
                     "reason": "no_goal_bound_teach_path",
                 }
+                first = job.sequence == 0
+                if self.long_guide:
+                    # A localizer failure must not silently produce a far-goal plan.
+                    planner_goal_image, taught_path_audit = self.long_guide.select(
+                        job.observations[-1], job.snapshot_pose,
+                    )
+                    anchor = taught_path_audit["planning_goal_anchor"]
+                    if sha256_file(self.long_guide.paths[anchor]) != self.long_anchor_hashes[anchor]:
+                        raise RuntimeError("long route anchor changed during navigation")
+                    first = anchor != self.active_anchor
+                    if first:
+                        recovery_visual_direction = recovery_visual_streak = recovery_visual_misses = 0
+                    taught_path_audit["segment_entry"] = first
+                    taught_path_audit["planning_goal_sha256"] = self.long_anchor_hashes[anchor]
                 try:
                     goal_visual_profile = cached_goal_visual_profile
                     source_teach_run = (
@@ -4016,7 +4094,11 @@ class V70LiveNavNode(Node):
                     unique_visual_frames = len(
                         set(job.visual_image_sha256)
                     )
-                    if unique_visual_frames < 2:
+                    if self.long_guide and not taught_path_audit["terminal_anchor_active"]:
+                        # Do not let distant terminal votes leak into a local segment.
+                        visual_bearing = {"valid": False, "direction": 0, "frames": [],
+                                          "reason": "intermediate_route_goal"}
+                    elif unique_visual_frames < 2:
                         visual_bearing = {
                             "schema": "v70_visual_bearing_v2",
                             "valid": False,
@@ -4206,7 +4288,7 @@ class V70LiveNavNode(Node):
                     or confirmed_visual_direction
                     or (
                         0
-                        if centered_visual
+                        if centered_visual or (self.long_guide and first)
                         else int(job.route_intent_direction)
                     )
                 )
@@ -4230,6 +4312,7 @@ class V70LiveNavNode(Node):
                     ),
                     observations=job.observations,
                     goal_image=planner_goal_image,
+                    neutral_taught_route=bool(self.long_guide and not planner_direction),
                     poses=job.poses,
                     route_intent_direction=planner_direction,
                     strict_route_intent=bool(
@@ -4328,6 +4411,18 @@ class V70LiveNavNode(Node):
                         "safe_bridge_must_be_healthy_before_motion"
                     ),
                 }
+                if (
+                    self._startup_alignment_allowed(
+                        job, visual_bearing, self.startup_target, taught_path_audit, first=first,
+                    )
+                    and not (operator_guidance_direction or goal_visual_profile)
+                    and (not planner_direction or self.long_guide is not None)
+                    and not result["abstained"]
+                ):
+                    result["startup_alignment"] = startup_bearing(
+                        self.planner.startup_similarities(job.observations[-1], planner_goal_image),
+                        continuing=not first,
+                    )
                 result["visual_bearing"] = visual_bearing
                 result["visual_goal_proximity"] = visual_goal_proximity(
                     visual_bearing,
@@ -5475,6 +5570,8 @@ class V70LiveNavNode(Node):
         output: PlanningOutput,
         now: float,
     ) -> None:
+        prior = self.startup_target
+        self.startup_target = None
         self.plan_inflight = False
         self.inflight_plan_sequence = None
         self.inflight_plan_settle_prefetch = False
@@ -5714,6 +5811,40 @@ class V70LiveNavNode(Node):
                 return
 
         taught_path_result = result.get("taught_path_guide", {})
+        first = output.job.sequence == 0
+        if self.long_guide:
+            if self.args.live and (
+                not output.job.motion_authorized_at_snapshot
+                or output.job.interlock_generation != self.interlock_generation
+                or not motion_interlock_allows_nonzero(
+                    stop_file=self.stop_file, arm_file=self.arm_file,
+                )
+            ):
+                self._publish_zero()
+                self.next_plan_time = now
+                self._log("long_route_stale_authorization", sequence=output.job.sequence)
+                return
+            anchor = taught_path_result.get("planning_goal_anchor")
+            if (not taught_path_result.get("enabled") or type(anchor) is not int
+                    or not 0 <= anchor < len(self.long_anchor_hashes)
+                    or taught_path_result.get("planning_goal_sha256") != self.long_anchor_hashes[anchor]
+                    or (self.active_anchor is not None and anchor < self.active_anchor)):
+                self._latch_fault("invalid_long_route_segment")
+                return
+            first = self.active_anchor != anchor
+            if first:
+                self._log("long_route_segment", previous=self.active_anchor, anchor=anchor)
+                self.active_anchor = anchor
+                prior = None
+                self.last_non_abstained_action = None
+                self.last_non_abstained_action_repeats = 0
+                self.last_non_abstained_action_time = 0.0
+                self.pending_execution_actions.clear()
+                self.route_intent_direction = self.route_intent_opposite_streak = 0
+                self.route_intent_endpoint_y_m = None
+                self.approach_mode = False
+                self.abstention_forward_distance_m = 0.0
+                self.abstention_near_target_step_used = False
         taught_start_reliably_matched = bool(
             isinstance(taught_path_result, dict)
             and int(taught_path_result.get("matched_anchor", -1)) == 0
@@ -5760,9 +5891,7 @@ class V70LiveNavNode(Node):
         )
         corridor_active = bool(
             isinstance(taught_path_result, dict)
-            and taught_path_result.get("odometry_progress", {}).get(
-                "route_intent_corridor_frames"
-            )
+            and taught_path_result.get("route_intent_corridor_frames")
         )
         if (
             taught_direction in (-1, 1)
@@ -5887,7 +6016,7 @@ class V70LiveNavNode(Node):
         )
         taught_path_audit = summary["taught_path_guide"]
         if (
-            taught_path_audit.get("junction_landmark_relocalized")
+            not self.long_guide and taught_path_audit.get("junction_landmark_relocalized")
             and not self.outdoor_junction_forward_turn_committed
         ):
             # This real-robot landmark is the recurring T junction where the
@@ -5931,6 +6060,9 @@ class V70LiveNavNode(Node):
             < int(taught_path_audit.get("anchor_count", 1)) - 1
         )
         summary["taught_local_goal_active"] = taught_local_goal_active
+        if self.long_guide:
+            summary["startup_alignment"] = result.get("startup_alignment")
+            summary["mirror_consensus"] = result.get("mirror_consensus")
         summary["planner_route_intent_direction"] = int(
             result.get(
                 "planner_route_intent_direction",
@@ -6001,6 +6133,7 @@ class V70LiveNavNode(Node):
         )
         deviation_recovery_action_allowed = bool(
             taught_route_deviation_hold
+            and self.long_guide is None
             and not bool(result.get("abstained"))
             and selected_deviation_action.shape == (3,)
             and np.all(np.isfinite(selected_deviation_action))
@@ -6038,7 +6171,9 @@ class V70LiveNavNode(Node):
                 **summary["taught_route_deviation_gate"],
             }
             self.last_plan_summary = summary
-            if self._start_last_valid_action_replay(
+            if self.long_guide:
+                self.last_non_abstained_action = None
+            elif self._start_last_valid_action_replay(
                 summary=summary,
                 latest=latest,
                 now=now,
@@ -6789,7 +6924,7 @@ class V70LiveNavNode(Node):
                     "current_goal_cosine_distance"
                 ]
             ),
-            final_topological_node=self.route.is_final,
+            final_topological_node=self.route.is_final and not taught_local_goal_active,
             sensor_valid=True,
             safety_hold=False,
         )
@@ -7086,6 +7221,46 @@ class V70LiveNavNode(Node):
                     VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD,
                 )
             )
+        # This cue is execution-only. It cannot authorize a planner recovery,
+        # create a route intent, resurrect a rejected plan or reuse a stale H2.
+        startup_cue = result.get("startup_alignment") or {}
+        startup_yaw = None
+        limit = VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD
+        direction_ok = not (
+            taught_execution_direction or planner_execution_direction or self.route_intent_direction
+        )
+        if self.long_guide and startup_cue.get("valid"):
+            turn = taught_turn_limit(taught_path_result)
+            direction_ok = bool(
+                turn and turn * startup_cue["bearing_rad"] > 0
+                and planner_execution_direction == taught_execution_direction
+                and self.route_intent_direction in (0, taught_execution_direction)
+                and not taught_route_deviation_hold
+            )
+            if direction_ok:
+                limit = min(limit, abs(turn))
+        if (
+            startup_cue.get("valid") and not visual_turn_override_enabled
+            and direction_ok and not autonomous_visual_direction
+            and self._startup_alignment_allowed(
+                output.job, visual_bearing, prior, taught_path_result, first=first,
+            )
+            and all(d * startup_cue["bearing_rad"] > 0 for d in visual_frame_directions)
+            and not (visual_frame_conflict or visual_direction)
+            and stationary and not (far_target_model_reacquire or self.approach_mode)
+            and prefix_audit.get("reason") != "bounded_prefix_not_found"
+        ):
+            remaining = (
+                wrap_angle(prior.yaw - latest.yaw) if prior is not None else None
+            )
+            startup_yaw = alignment_yaw(
+                execution_prefix[0], startup_cue, endpoint_y=selected_endpoint_y_m,
+                remaining=remaining, limit=limit,
+            )
+            if startup_yaw is not None:
+                visual_turn_action[2] = startup_yaw
+                autonomous_visual_direction = 1 if startup_yaw > 0 else -1
+                visual_turn_override_enabled = True
         visual_turn_action, visual_turn_audit = (
             operator_guided_turn_first_action(
                 visual_turn_action,
@@ -7122,7 +7297,8 @@ class V70LiveNavNode(Node):
         summary["autonomous_visual_turn_override"] = {
             **visual_turn_audit,
             "schema": "v70_autonomous_visual_turn_v1",
-            "source": "reliable_visual_bearing",
+            "source": "startup_alignment" if startup_yaw is not None else "reliable_visual_bearing",
+            **({"startup_alignment": startup_cue} if startup_cue else {}),
             "planner_minimum_center_offset": (
                 DIRECTIONAL_RECOVERY_MIN_CENTER_OFFSET
             ),
@@ -7342,7 +7518,24 @@ class V70LiveNavNode(Node):
                 f"selected_action_rejected:{start.reason}"
             )
             return
-        self.last_non_abstained_action = execution_action.copy()
+        if startup_yaw is not None and visual_turn_audit.get("active"):
+            # An image-specific arc must not become a replay or bridge seed.
+            self.last_non_abstained_action = None
+            if first:
+                bearing = startup_cue["bearing_rad"]
+                if self.long_guide:
+                    bearing = math.copysign(min(abs(bearing), abs(turn)), bearing)
+                self.startup_target = StartupTarget(
+                    yaw=wrap_angle(latest.yaw + bearing),
+                    sequence=output.job.sequence,
+                    anchor=self.active_anchor,
+                    goal_sha256=output.job.goal_sha256,
+                    image_sha256=output.job.image_sha256[-1],
+                    generation=output.job.interlock_generation,
+                )
+                self.rolling_prefetch_after = None
+        else:
+            self.last_non_abstained_action = execution_action.copy()
         self.last_non_abstained_action_time = now
         self.last_non_abstained_action_repeats = 0
         self._reset_plan_hold_budget("navigation_action_started")
@@ -7615,6 +7808,9 @@ class V70LiveNavNode(Node):
         if interlock != self.last_interlock:
             self.interlock_generation += 1
         if self.last_interlock and not interlock:
+            self.startup_target = None
+            if self.long_guide:
+                self.last_non_abstained_action = None
             self.follower.reset("interlock_closed")
             self._reset_active_scan("interlock_closed")
             self.target_visual_locked = False
@@ -7939,6 +8135,7 @@ class V70LiveNavNode(Node):
                 )
             if (
                 self.args.settle_plan_prefetch
+                and self.startup_target is None
                 and not self.settle_prefetch_suspended
                 and command.phase is FollowerPhase.SETTLE
                 and command.reason == "drive_complete_settle_started"
@@ -8235,8 +8432,9 @@ def main() -> int:
         )
         if len(route.goals) != 1:
             raise RuntimeError(
-                "this V4 entry point supports exactly one goal image"
+                "provide one terminal image, with a teach package for --long-route"
             )
+        check_package(args.route_manifest, route.goals[0].image, required=args.long_route)
         goal_profile_startup = []
         for goal in route.goals:
             goal_sha256 = sha256_file(goal.image)
