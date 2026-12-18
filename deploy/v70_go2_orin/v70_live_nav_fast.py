@@ -122,6 +122,8 @@ from v70_scan_annotation import (
 )
 from v70_unitree_camera_worker import jpeg_structure_error
 from v70_long_route import MAX_ANCHORS, check_package
+from v70_curve_tracking import Bend, Progress, curve_request, update_progress
+from v70_turn_lookahead import lookahead_yaw, model_bearing_yaw
 from v70_startup_alignment import (
     taught_turn_limit,
     StartupTarget,
@@ -130,6 +132,7 @@ from v70_startup_alignment import (
     visual_allows_alignment,
 )
 from v70_visual_bearing import (
+    distinct_matches,
     estimate_goal_visual_bearing,
     unresolved_frame_direction_conflict,
 )
@@ -201,9 +204,6 @@ TAUGHT_PATH_LOOKAHEAD_ANCHORS = 1
 TAUGHT_PATH_MIN_MATCH_SCORE = 12.0
 TAUGHT_PATH_MODERATE_MATCH_SCORE = 6.0
 TAUGHT_PATH_MODERATE_CONFIRMATIONS = 2
-OUTDOOR_JUNCTION_LANDMARK_FRAME = 69
-OUTDOOR_JUNCTION_LANDMARK_MIN_SCORE = 120.0
-OUTDOOR_JUNCTION_DISTANCE_FROM_START_M = 4.20
 VISUAL_APPROACH_SCALE_RATIO = 0.30
 VISUAL_HOLD_SCALE_RATIO = 0.48
 VISUAL_HOLD_LATEST_SCALE_RATIO = 0.58
@@ -275,6 +275,9 @@ class PlanningJob:
     settle_prefetch: bool
     motion_prefetch: bool
     visual_recheck_only: bool = False
+    prior_bend: Bend | None = None
+    optional_probe_cutoff: float | None = None
+    segment_snapshot: int | None = None
 
 
 @dataclass(frozen=True)
@@ -355,25 +358,15 @@ def visual_goal_proximity(
     ]
     ratios: list[float] = []
     scale_source: str | None = None
-    if visual_bearing.get("cue") == "warm_target_color":
-        profile = visual_bearing.get("goal_color_profile", {})
-        reference_fraction = float(profile.get("goal_area_fraction", 0.0))
-        if math.isfinite(reference_fraction) and reference_fraction > 0.0:
-            for frame in frames:
-                fraction = frame.get("component_area_fraction")
-                if fraction is not None and math.isfinite(float(fraction)):
-                    ratios.append(float(fraction) / reference_fraction)
-            scale_source = "warm_component_area_ratio"
-    else:
-        reference_fraction = float(
-            visual_bearing.get("goal_reference_area_fraction", 0.0)
-        )
-        if math.isfinite(reference_fraction) and reference_fraction > 0.0:
-            for frame in frames:
-                fraction = frame.get("projected_area_fraction")
-                if fraction is not None and math.isfinite(float(fraction)):
-                    ratios.append(float(fraction) / reference_fraction)
-            scale_source = "feature_homography_area_ratio"
+    reference_fraction = float(
+        visual_bearing.get("goal_reference_area_fraction", 0.0)
+    )
+    if math.isfinite(reference_fraction) and reference_fraction > 0.0:
+        for frame in frames:
+            fraction = frame.get("projected_area_fraction")
+            if fraction is not None and math.isfinite(float(fraction)):
+                ratios.append(float(fraction) / reference_fraction)
+        scale_source = "feature_homography_area_ratio"
     if len(ratios) < 2:
         audit["reason"] = "insufficient_scale_frames"
         return audit
@@ -440,13 +433,7 @@ def visual_target_continuity(
     locked: bool,
     trusted_scale_ratio: float | None,
 ) -> tuple[dict[str, Any], bool, float | None]:
-    """Reject an implausibly vanishing warm target after it was acquired.
-
-    A target that occupied roughly ten percent of its goal-image area cannot
-    shrink to one percent during one forward action. The latest real run did
-    exactly that because a 35-pixel warm component was accepted after the
-    chair left view. This check acquires only from two scale-bearing frames.
-    """
+    """Check continuity using the projected geometric scale of a locked target."""
 
     audit: dict[str, Any] = {
         "schema": "v70_visual_target_continuity_v1",
@@ -464,15 +451,7 @@ def visual_target_continuity(
         visual_proximity = {}
 
     ratios: list[float] = []
-    if visual_bearing.get("cue") == "warm_target_color":
-        profile = visual_bearing.get("goal_color_profile", {})
-        reference_fraction = float(profile.get("goal_area_fraction", 0.0))
-        area_key = "component_area_fraction"
-    else:
-        reference_fraction = float(
-            visual_bearing.get("goal_reference_area_fraction", 0.0)
-        )
-        area_key = "projected_area_fraction"
+    reference_fraction = float(visual_bearing.get("goal_reference_area_fraction", 0.0))
     frames = [
         frame
         for frame in visual_bearing.get("frames", [])
@@ -483,7 +462,7 @@ def visual_target_continuity(
         for frame in recent_frames:
             if not frame.get("valid"):
                 continue
-            fraction = frame.get(area_key)
+            fraction = frame.get("projected_area_fraction")
             if fraction is None or not math.isfinite(float(fraction)):
                 continue
             ratios.append(float(fraction) / reference_fraction)
@@ -594,7 +573,6 @@ def reliable_visual_recheck_direction(
         direction
         if (
             visual_bearing.get("valid")
-            and visual_bearing.get("cue") == "warm_target_color"
             and direction in (-1, 1)
             and route_direction in (0, direction)
             and int(visual_bearing.get("opposing_count", 0) or 0) == 0
@@ -878,6 +856,38 @@ class TaughtPathGuide:
             previous_x, previous_y = x_m, y_m
         return tuple(result)
 
+    def preview(self):
+        """Only scalar localization state and the completed set may change in select()."""
+        import copy
+        clone = copy.copy(self)
+        clone._completed_straight_corridors = set(self._completed_straight_corridors)
+        return clone
+
+    def same_segment(self, anchor, pose, audit=None):
+        """Check the endpoint without committing speculative visual or odometry updates."""
+        if (not self.portable or type(anchor) is not int or anchor <= 0
+                or anchor >= len(self.paths)-1 or self._navigation_start_pose is None
+                or self.progress_anchor + TAUGHT_PATH_LOOKAHEAD_ANCHORS != anchor
+                or self.pending_anchor is not None):
+            return False
+        probe = self.preview()
+        odom = probe._update_progress_from_odometry(pose)
+        if (not odom.get("trusted") or probe.progress_anchor != self.progress_anchor
+                or odom["nearest_frame"] >= self.frame_numbers[anchor]):
+            return False
+        if audit is None:
+            return True
+        intent = probe._route_intent_audit(self.frame_numbers[anchor], odom)
+        return bool(audit.get("enabled") and audit.get("route_intent_trusted")
+                    and audit.get("odometry_progress", {}).get("trusted")
+                    and audit.get("planning_goal_anchor") == anchor
+                    and audit.get("progress_anchor") == self.progress_anchor
+                    and not audit.get("startup_relocalized")
+                    and not audit.get("terminal_anchor_active")
+                    and audit.get("pending_anchor") is None
+                    and not audit.get("segment_entry")
+                    and intent["route_intent_direction"] == audit.get("route_intent_direction"))
+
     def _update_progress_from_odometry(self, pose: Pose2D) -> dict[str, Any]:
         current = (float(pose.x), float(pose.y), float(pose.yaw))
         if self._navigation_start_pose is None:
@@ -1030,14 +1040,7 @@ class TaughtPathGuide:
         anchor_kp, anchor_desc = anchor
         if current_desc is None or anchor_desc is None:
             return 0.0, 0, 0
-        pairs = self._matcher.knnMatch(current_desc, anchor_desc, k=2)
-        good = [
-            first
-            for pair in pairs
-            if len(pair) == 2
-            for first, second in [pair]
-            if first.distance < 0.72 * second.distance
-        ]
+        good = distinct_matches(self._matcher, current, anchor)
         inliers = 0
         if len(good) >= 4:
             source = np.float32(
@@ -1074,39 +1077,6 @@ class TaughtPathGuide:
             scored, key=lambda item: item[0][0]
         )
         previous = self.progress_anchor
-        junction_landmark_relocalized = False
-        junction_relocalization_source: str | None = None
-        if (
-            current_pose is not None
-            and not self.portable
-            and self._odometry_progress_frame < OUTDOOR_JUNCTION_LANDMARK_FRAME
-            and OUTDOOR_JUNCTION_LANDMARK_FRAME in self.frame_numbers
-        ):
-            landmark_index = self.frame_numbers.index(
-                OUTDOOR_JUNCTION_LANDMARK_FRAME
-            )
-            landmark_score = self._score(
-                current,
-                self._anchor_features[landmark_index],
-            )
-            distance_landmark = bool(
-                float(odometry.get("distance_from_start_m", 0.0))
-                >= OUTDOOR_JUNCTION_DISTANCE_FROM_START_M
-            )
-            visual_landmark = bool(
-                landmark_score[0] >= OUTDOOR_JUNCTION_LANDMARK_MIN_SCORE
-            )
-            if visual_landmark or distance_landmark:
-                best_score, good_matches, inliers = landmark_score
-                matched = landmark_index
-                self._relocalize_odometry_to_anchor(current_pose, matched)
-                odometry = self._update_progress_from_odometry(current_pose)
-                junction_landmark_relocalized = True
-                junction_relocalization_source = (
-                    "visual"
-                    if visual_landmark
-                    else "distance_from_start"
-                )
         strong_match = best_score >= TAUGHT_PATH_MIN_MATCH_SCORE
         moderate_forward_match = bool(
             best_score >= TAUGHT_PATH_MODERATE_MATCH_SCORE
@@ -1187,9 +1157,7 @@ class TaughtPathGuide:
             "good_matches": good_matches,
             "homography_inliers": inliers,
             "progress_match_reason": (
-                "outdoor_junction_visual_landmark"
-                if junction_landmark_relocalized
-                else "startup_visual_relocalization"
+                "startup_visual_relocalization"
                 if startup_relocalized
                 else "strong_match"
                 if strong_match
@@ -1204,15 +1172,6 @@ class TaughtPathGuide:
                 self.pending_anchor_confirmations
             ),
             "startup_relocalized": startup_relocalized,
-            "junction_landmark_relocalized": (
-                junction_landmark_relocalized
-            ),
-            "junction_relocalization_source": (
-                junction_relocalization_source
-            ),
-            "junction_distance_trigger_m": (
-                OUTDOOR_JUNCTION_DISTANCE_FROM_START_M
-            ),
             "progress_anchor": self.progress_anchor,
             "planning_goal_anchor": goal_anchor,
             "planning_goal_frame": self.frame_numbers[goal_anchor],
@@ -1251,6 +1210,8 @@ def suppress_terminal_bearing_during_taught_path(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--route-manifest", required=True, type=Path)
+    parser.add_argument("--segment-prefetch", action="store_true",
+                        help="Permit bounded DRIVE prefetch within a nonterminal taught segment.")
     parser.add_argument("--long-route", action="store_true",
                         help="Follow a packaged teach recording with local image goals.")
     parser.add_argument("--interface", default="enP8p1s0")
@@ -1312,6 +1273,74 @@ def parse_args() -> argparse.Namespace:
             "learned candidates are all rejected (enabled in every mode "
             "by default; the recovery pool still passes every gate)"
         ),
+    )
+    parser.add_argument(
+        "--centered-fallback", action="store_true",
+        help="Try a mirror after rejection with a confirmed centered target and no signed intent.",
+    )
+    parser.add_argument(
+        "--model-bearing", action="store_true",
+        help="Check weak confirmed bearings against mirrored DINO patches and the selected plan.",
+    )
+    parser.add_argument(
+        "--ltwm-startup-motion", action="store_true",
+        help="Probe physically distinct first-plan motions in both views.",
+    )
+    parser.add_argument(
+        "--ltwm-phases", action="store_true",
+        help="Compare matched turns across distinct observed frames.",
+    )
+    parser.add_argument(
+        "--ltwm-early-search", action="store_true",
+        help="Generate extra paired proposals from the LTWM-ranked NoMaD pool.",
+    )
+    parser.add_argument(
+        "--ltwm-execution", nargs=2, type=float, metavar=("LATENCY_S", "FORWARD_GAIN"),
+        help="Recheck admitted amplitudes using a calibrated follower rollout.",
+    )
+    parser.add_argument(
+        "--ltwm-amplitude", action="store_true",
+        help="Compare equal-length turn amplitudes on fresh, unguided double-view plans.",
+    )
+    parser.add_argument(
+        "--ltwm-arc-probe", action="store_true",
+        help="Check smoother turn proposals on stationary plans with an additional gated LTWM batch",
+    )
+    parser.add_argument(
+        "--ltwm-turn-strength", action="store_true",
+        help="Compare safe same-side candidates using the existing LTWM predictions",
+    )
+    parser.add_argument(
+        "--ltwm-direction", action="store_true",
+        help="Compare admitted directions with paired world-model rollouts in manual short routes.",
+    )
+    parser.add_argument(
+        "--curve-require-progress", action="store_true",
+        help="Without a confirmed visual direction require sustained NoMaD progress before strengthening turns.",
+    )
+    parser.add_argument(
+        "--curve-progress-guard", action="store_true",
+        help="Suspend extra curve steering when both visual and temporal progress deteriorate.",
+    )
+    parser.add_argument(
+        "--curve-timing", action="store_true",
+        help="Require LTWM support for earlier steering in both views.",
+    )
+    parser.add_argument(
+        "--curve-common-arc", action="store_true",
+        help="Limit curve steering to the yaw supported by both consecutive plans.",
+    )
+    parser.add_argument(
+        "--curve-fresh-check", action="store_true",
+        help="Request an endpoint observation to confirm an eligible bend before resuming prefetch.",
+    )
+    parser.add_argument(
+        "--curve-tracking", action="store_true",
+        help="Use two fresh, agreeing plans for bounded manual-stop curve tracking.",
+    )
+    parser.add_argument(
+        "--turn-lookahead", action="store_true",
+        help="Use a visually confirmed H4 bend for weak H1 turns in manual-stop realrobot mode.",
     )
     parser.add_argument(
         "--startup-alignment", action="store_true",
@@ -1410,6 +1439,11 @@ def parse_args() -> argparse.Namespace:
             "prefetch the next plan during the final verified DRIVE and "
             "rebase its first SE(2) endpoint at handoff"
         ),
+    )
+    parser.add_argument(
+        "--wait-for-prefetch",
+        action="store_true",
+        help="hold at an exhausted action prefix instead of adding motion while a prefetched plan is outstanding",
     )
     parser.add_argument(
         "--async-plan-images",
@@ -1626,13 +1660,40 @@ def validate_args(args: argparse.Namespace) -> None:
         value = float(getattr(args, name))
         if not math.isfinite(value) or value <= 0.0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if args.segment_prefetch and not (
+        args.long_route and args.live and args.operator_stop_only
+        and args.rolling_plan_prefetch and args.wait_for_prefetch and not args.settle_plan_prefetch
+    ):
+        raise ValueError("segment prefetch requires a live manual long route and endpoint wait")
     if args.long_route:
         if args.execution_policy != "realrobot" or (args.live and not args.operator_stop_only):
             raise ValueError("long routes require realrobot and manual stopping in live mode")
-        if args.rolling_plan_prefetch or args.settle_plan_prefetch or args.scan_only:
+        if (args.rolling_plan_prefetch and not args.segment_prefetch) or args.settle_plan_prefetch or args.scan_only:
             raise ValueError("long routes require stationary replanning without scan-only")
     if args.operator_stop_only and not args.live:
         raise ValueError("--operator-stop-only requires --live")
+    turn_modes = (getattr(args, "ltwm_amplitude", False),
+                  getattr(args, "ltwm_turn_strength", False),
+                  getattr(args, "ltwm_arc_probe", False))
+    if getattr(args, "ltwm_startup_motion", False) and not (
+            getattr(args, "ltwm_phases", False) and getattr(args, "fixed_pool_fast_path", False)):
+        raise ValueError("startup motion requires fixed pool and turn phases")
+    if getattr(args, "ltwm_phases", False) and not getattr(args, "ltwm_early_search", False):
+        raise ValueError("turn phases require early search")
+    if getattr(args, "ltwm_early_search", False) and not getattr(args, "ltwm_execution", None):
+        raise ValueError("early search requires calibrated execution and amplitude mode")
+    if getattr(args, "ltwm_execution", None) is not None:
+        latency, gain = args.ltwm_execution
+        if not turn_modes[0] or not (.2 <= latency <= 12 and 0 < gain <= 2):
+            raise ValueError("execution probe needs LTWM amplitude and valid calibration")
+    if turn_modes[0] and args.mirror_consensus != "consensus":
+        raise ValueError("LTWM amplitude requires mirror consensus")
+    if any(turn_modes):
+        if sum(turn_modes) > 1 or getattr(args, "ltwm_direction", False):
+            raise ValueError("select one LTWM refinement mode")
+        if not (args.live and args.operator_stop_only and not args.long_route
+                and args.execution_policy == "realrobot" and not args.scan_only):
+            raise ValueError("turn refinement requires a manual single-goal realrobot run")
     if args.execution_policy not in ("realrobot", "fresh_h1"):
         raise ValueError("--execution-policy must be realrobot or fresh_h1")
     if args.mirror_consensus not in ("off", "consensus", "fallback"):
@@ -1642,6 +1703,18 @@ def validate_args(args: argparse.Namespace) -> None:
     replay_age = float(args.last_valid_replay_max_age)
     if not math.isfinite(replay_age) or not 0.0 < replay_age <= 60.0:
         raise ValueError("--last-valid-replay-max-age must be in (0, 60]")
+    if getattr(args, "curve_timing", False) and not (
+        args.curve_common_arc and args.mirror_consensus == "consensus"
+    ):
+        raise ValueError("--curve-timing requires --curve-common-arc and mirror consensus")
+    if getattr(args, "curve_common_arc", False) and not args.curve_fresh_check:
+        raise ValueError("--curve-common-arc requires --curve-fresh-check")
+    if getattr(args, "curve_fresh_check", False) and not (
+        args.live and args.operator_stop_only and args.execution_policy == "realrobot"
+        and args.curve_tracking and args.curve_progress_guard and not args.long_route
+        and (args.rolling_plan_prefetch or args.settle_plan_prefetch)
+    ):
+        raise ValueError("--curve-fresh-check requires short manual realrobot mode with guarded curve tracking and prefetch")
     if args.settle_plan_prefetch and (
         not args.live or not args.operator_stop_only
     ):
@@ -2246,6 +2319,18 @@ class V70LiveNavNode(Node):
     ) -> None:
         super().__init__("v70_live_navigation")
         self.args = args
+        self.prefetch_reserve_s = float(os.environ.get("V70_PREFETCH_RESERVE_S", "0"))
+        if not 0 <= self.prefetch_reserve_s <= ROLLING_PREFETCH_MAX_AGE_S:
+            raise ValueError("V70_PREFETCH_RESERVE_S must be within the prefetch lifetime")
+        self._inside_turn = None
+        if (os.environ.get("V70_LTWM_ALIGN") == "1" and os.environ.get("V70_FLANK_CHECK") == "1"
+                and args.live and args.operator_stop_only and not args.long_route):
+            from sensor_msgs.msg import PointCloud2
+            from v70_flank import Flank
+            self._inside_turn = Flank()
+            self.create_subscription(
+                PointCloud2, os.environ.get("V70_CLOUD_TOPIC","/utlidar/cloud_base"),
+                lambda msg: self._inside_turn.accept(msg,time.monotonic()),qos_profile_sensor_data)
         self.planner = planner
         self.camera = camera
         self.route = RouteProgress(route)
@@ -2360,7 +2445,6 @@ class V70LiveNavNode(Node):
         self.last_non_abstained_action: np.ndarray | None = None
         self.last_non_abstained_action_time = 0.0
         self.last_non_abstained_action_repeats = 0
-        self.outdoor_junction_forward_turn_committed = False
         self.cumulative_scan_translation_m = 0.0
         self.external_control_rebase_pending = False
         self.external_control_rebase_reason: str | None = None
@@ -2437,6 +2521,8 @@ class V70LiveNavNode(Node):
         self.inflight_plan_snapshot_pose: Pose2D | None = None
         self.invalidated_plan_sequences: set[int] = set()
         self.next_plan_time = time.monotonic()
+        self.curve_progress: Progress | None = None
+        self.previous_bend: Bend | None = None
         self.last_plan_summary: dict[str, Any] | None = None
         self.last_goal_decision: dict[str, Any] | None = None
         self.started_time = time.monotonic()
@@ -3821,6 +3907,11 @@ class V70LiveNavNode(Node):
             visual_poses=tuple(visual_poses),
             history_source=history_source,
             snapshot_time=now,
+            segment_snapshot=self.active_anchor if self.long_guide and motion_prefetch else None,
+            optional_probe_cutoff=(
+                now + ROLLING_PREFETCH_MAX_AGE_S - self.prefetch_reserve_s
+                if (motion_prefetch or settle_prefetch) and self.prefetch_reserve_s else None
+            ),
             snapshot_pose=Pose2D(
                 receive_time=latest.receive_time,
                 x=latest.x,
@@ -3844,6 +3935,7 @@ class V70LiveNavNode(Node):
             ),
             settle_prefetch=bool(settle_prefetch),
             motion_prefetch=bool(motion_prefetch),
+            prior_bend=(self.previous_bend if getattr(self.args, "curve_timing", False) else None),
             visual_recheck_only=bool(
                 self.target_visual_recheck_active
                 and self.args.operator_stop_only
@@ -3862,6 +3954,24 @@ class V70LiveNavNode(Node):
                 )
         return job
 
+    def _segment_window_open(self, command, latest):
+        """Do not plan across an expected anchor transition or consume most of H1."""
+        if not self.long_guide:
+            return True
+        if (not self.args.segment_prefetch or self.plan_inflight
+                or self.pending_execution_actions or self.follower.phase is not FollowerPhase.DRIVE
+                or latest is None or self.active_anchor is None):
+            return False
+        distance = getattr(self.follower, "_target_distance_m", math.nan)
+        remaining = distance - command.progress_m
+        tolerance = self.follower.config.drive_tolerance_m
+        if not tolerance < remaining <= min(distance * .5, 4 * tolerance):
+            return False
+        forecast = Pose2D(latest.receive_time,
+                          latest.x + remaining * math.cos(latest.yaw),
+                          latest.y + remaining * math.sin(latest.yaw), latest.yaw)
+        return self.long_guide.same_segment(self.active_anchor, forecast)
+
     def _request_plan(
         self,
         now: float,
@@ -3875,6 +3985,15 @@ class V70LiveNavNode(Node):
             and self.target_visual_recheck_active
         ):
             minimum_camera_receive_time = self.target_visual_recheck_after
+        if self.long_guide and (allow_follower_motion or allow_follower_settle):
+            pose = self.odom.latest()
+            if (not self.args.segment_prefetch or allow_follower_settle
+                    or self.follower.phase is not FollowerPhase.DRIVE
+                    or self.pending_execution_actions or self.plan_inflight
+                    or self.plan_sequence < 2 or self.approach_mode
+                    or self.target_visual_recheck_active or self.external_control_rebase_pending
+                    or pose is None or not self.long_guide.same_segment(self.active_anchor, pose)):
+                return
         motion_prefetch_allowed = bool(
             allow_follower_motion
             and self.args.rolling_plan_prefetch
@@ -3904,6 +4023,7 @@ class V70LiveNavNode(Node):
             or self.precision_goal_hold
             or self.fault_reason is not None
             or now < self.next_plan_time
+            or now < getattr(self, "_blocked_until", 0.0)
             # A live plan collected before ARM is unusable: opening the
             # interlock deliberately invalidates it and requires a fresh
             # active scan.  Suppress that wasted CEM load so videohub stays
@@ -3978,6 +4098,24 @@ class V70LiveNavNode(Node):
             visual_recheck_only=job.visual_recheck_only,
         )
 
+    def _model_bearing_allowed(self, job: PlanningJob, gate: dict) -> bool:
+        """Only recheck an existing direction between planner and execution thresholds."""
+        if not (
+            self.args.model_bearing and self.action_reuse_enabled
+            and self.args.live and self.args.operator_stop_only and not self.args.long_route
+            and not (job.motion_prefetch or job.settle_prefetch)
+            and not (job.operator_visual_hint or job.operator_direction_prior)
+            and not gate.get("reliable_centered_visual")
+        ):
+            return False
+        direction = gate.get("confirmed_visual_direction")
+        center = gate.get("center_x_norm")
+        return bool(
+            direction in (-1, 1) and center is not None
+            and DIRECTIONAL_RECOVERY_MIN_CENTER_OFFSET
+            <= direction * (0.5 - float(center)) < VISUAL_TURN_OVERRIDE_MIN_CENTER_OFFSET
+        )
+
     def _startup_alignment_allowed(
         self, job: PlanningJob, visual: dict, prior: StartupTarget | None,
         guide: dict, *, first: bool,
@@ -4017,6 +4155,7 @@ class V70LiveNavNode(Node):
                 continue
             if job is None:
                 return
+            prior_visual = recovery_visual_direction, recovery_visual_streak, recovery_visual_misses
             try:
                 if self.long_guide and job.goal_sha256 != self.long_goal_sha:
                     raise RuntimeError("long route goal changed during navigation")
@@ -4042,12 +4181,22 @@ class V70LiveNavNode(Node):
                 first = job.sequence == 0
                 if self.long_guide:
                     # A localizer failure must not silently produce a far-goal plan.
-                    planner_goal_image, taught_path_audit = self.long_guide.select(
+                    speculative = job.motion_prefetch or job.settle_prefetch
+                    guide = self.long_guide.preview() if speculative else self.long_guide
+                    planner_goal_image, taught_path_audit = guide.select(
                         job.observations[-1], job.snapshot_pose,
                     )
                     anchor = taught_path_audit["planning_goal_anchor"]
                     if sha256_file(self.long_guide.paths[anchor]) != self.long_anchor_hashes[anchor]:
                         raise RuntimeError("long route anchor changed during navigation")
+                    if speculative and (
+                            not self.args.segment_prefetch or job.settle_prefetch
+                            or job.segment_snapshot != self.active_anchor
+                            or not self.long_guide.same_segment(job.segment_snapshot, job.snapshot_pose, taught_path_audit)):
+                        self.output_queue.put(PlanningOutput(
+                            job=job, completed_time=time.monotonic(),
+                            result={"segment_refresh": True, "abstained": True}))
+                        continue
                     first = anchor != self.active_anchor
                     if first:
                         recovery_visual_direction = recovery_visual_streak = recovery_visual_misses = 0
@@ -4110,6 +4259,7 @@ class V70LiveNavNode(Node):
                             "frames": [],
                         }
                     else:
+                        pending_alignment = self.startup_target
                         visual_bearing = estimate_goal_visual_bearing(
                             goal_image,
                             job.visual_observations,
@@ -4134,7 +4284,16 @@ class V70LiveNavNode(Node):
                                 if goal_visual_profile is not None
                                 else "auto"
                             ),
-                            exposure_recovery=bool(self.args.rolling_plan_prefetch),
+                            # During the one allowed continuation the startup controller
+                            # already checks these same patches against residual yaw.
+                            # Keep SIFT vetoes, and do not count that evidence twice.
+                            patch_similarities=(
+                                None if pending_alignment is not None
+                                and pending_alignment.can_continue(
+                                    job, taught_path_audit.get("planning_goal_anchor")
+                                )
+                                else getattr(self.planner, "startup_similarities", None)
+                            ),
                         )
                     if goal_visual_profile is not None:
                         visual_bearing = apply_goal_visual_profile(
@@ -4226,39 +4385,17 @@ class V70LiveNavNode(Node):
                         operator_hint_direction
                     )
                 )
-                visual_confirmation_requirement = (
-                    1
-                    if (
-                        visual_bearing.get("cue") == "warm_target_color"
-                        and int(visual_bearing.get("consensus_count", 0)) >= 1
-                        and int(visual_bearing.get("opposing_count", 0)) == 0
-                    )
-                    else DIRECTIONAL_RECOVERY_VISUAL_CONFIRMATIONS
-                )
-                warm_immediate_direction = bool(
-                    strong_visual_direction
-                    and visual_confirmation_requirement == 1
-                )
+                visual_confirmation_requirement = DIRECTIONAL_RECOVERY_VISUAL_CONFIRMATIONS
                 route_memory_visual_agreement = bool(
                     strong_visual_direction
                     and int(job.route_intent_direction) in (-1, 1)
                     and int(job.route_intent_direction) == visual_direction
                 )
                 confirmed_visual_direction = (
-                    int(visual_direction)
-                    if (
-                        warm_immediate_direction
-                        or route_memory_visual_agreement
-                    )
-                    else (
-                        int(recovery_visual_direction)
-                        if (
-                        strong_visual_direction
-                        and recovery_visual_streak
-                        >= visual_confirmation_requirement
-                        )
-                        else 0
-                    )
+                    int(visual_direction) if route_memory_visual_agreement
+                    else int(recovery_visual_direction)
+                    if strong_visual_direction and recovery_visual_streak >= visual_confirmation_requirement
+                    else 0
                 )
                 centered_visual = reliable_centered_visual(
                     visual_bearing,
@@ -4270,18 +4407,7 @@ class V70LiveNavNode(Node):
                 taught_route_direction = int(
                     taught_path_audit.get("route_intent_direction", 0)
                 )
-                # Generic visual cues must pass the temporal gate before they
-                # steer CEM.  A strong warm-colour cue may act immediately only
-                # after the tiny-speck and opposing-vote checks above; this also
-                # prevents a discarded prefetch job from erasing a reliable
-                # current-frame direction.
-                # A centred terminal-object cue is not a valid reason to erase
-                # the geometric turn between taught intermediate anchors.  In
-                # the real run this zeroed a strong -2.07 right-turn signal and
-                # allowed the robot to continue toward the wall.  The taught
-                # direction remains bounded to the current local route goal;
-                # centred visual evidence may neutralize steering only after
-                # the taught guide no longer requests a turn.
+                # A local taught direction takes priority over terminal image evidence.
                 planner_direction = (
                     operator_hint_direction
                     or taught_route_direction
@@ -4313,6 +4439,74 @@ class V70LiveNavNode(Node):
                     observations=job.observations,
                     goal_image=planner_goal_image,
                     neutral_taught_route=bool(self.long_guide and not planner_direction),
+                    direction_config=self.follower.config if self.args.ltwm_direction else None,
+                    initial_heading=((self.follower.config,
+                                      job,getattr(self,"_ltwm_alignment",None)) if (
+                        os.environ.get("V70_LTWM_ALIGN") == "1"
+                        and getattr(self.args, "ltwm_amplitude", False)
+                        and self.args.live and self.action_reuse_enabled and self.args.operator_stop_only
+                        and self.args.turn_lookahead and job.motion_authorized_at_snapshot
+                        and not (self.args.long_route or self.long_guide or self.args.ltwm_direction
+                                 or job.operator_visual_hint or job.operator_direction_prior
+                                 or goal_visual_profile or taught_path_audit.get("enabled")
+                                 or planner_direction or centered_visual or confirmed_visual_direction)
+                        and not (job.visual_recheck_only or self.approach_mode or self.precision_goal_hold)
+                        and (job.sequence == 0 or (
+                            getattr(self, "_ltwm_alignment", None)
+                            and self._ltwm_alignment[1] < job.sequence <= self._ltwm_alignment[1]+4))
+                    ) else None),
+                    amplitude=bool(getattr(self.args, "ltwm_amplitude", False)),
+                    bend_probe=(
+                        (job, VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD)
+                        if getattr(self.args, "ltwm_execution", None)
+                        and getattr(self.args, "curve_timing", False)
+                        and job.prior_bend is not None else None
+                    ),
+                    startup_motion=bool(getattr(self.args, "ltwm_startup_motion", False)
+                                        and job.sequence == 0 and not job.motion_prefetch
+                                        and not job.settle_prefetch),
+                    phases=bool(getattr(self.args,"ltwm_phases",False)),
+                    early_search=bool(getattr(self.args,"ltwm_early_search",False)),
+                    execution_probe=(
+                        (*self.args.ltwm_execution, LIVE_H2_MAX_TOTAL_DISTANCE_M,
+                         LIVE_H2_MAX_TOTAL_ABS_YAW_RAD, LIVE_H2_MAX_INTERNAL_BEARING_CHANGE_RAD)
+                        if getattr(self.args, "ltwm_execution", None) else None
+                    ),
+                    arc_probe=bool(getattr(self.args, "ltwm_arc_probe", False)
+                                   and not (job.motion_prefetch or job.settle_prefetch)),
+                    turn_config=(
+                        self.follower.config if (
+                            (getattr(self.args, "ltwm_turn_strength", False)
+                             or getattr(self.args, "ltwm_arc_probe", False)
+                             or getattr(self.args, "ltwm_amplitude", False))
+                            and self.args.live and self.action_reuse_enabled
+                            and self.args.operator_stop_only and not self.args.long_route
+                            and not self.args.ltwm_direction
+                            and not ((getattr(self.args, "ltwm_arc_probe", False)
+                                      or getattr(self.args, "ltwm_amplitude", False))
+                                     and (job.motion_prefetch or job.settle_prefetch))
+                            and not (self.long_guide or taught_path_audit.get("enabled")
+                                     or goal_visual_profile or planner_direction
+                                     or job.operator_visual_hint or job.operator_direction_prior
+                                     or centered_visual or confirmed_visual_direction)
+                        ) else None
+                    ),
+                    ltwm_direction=bool(
+                        self.args.ltwm_direction and self.args.live and self.action_reuse_enabled
+                        and self.args.operator_stop_only and not self.args.long_route
+                        and not (self.long_guide or taught_path_audit.get("enabled") or goal_visual_profile)
+                        and not (job.motion_prefetch or job.settle_prefetch)
+                        and not (job.operator_visual_hint or job.operator_direction_prior)
+                        and not (centered_visual or planner_direction or allow_directional_recovery)
+                    ),
+                    centered_visual=bool(
+                        self.args.centered_fallback and centered_visual
+                        and self.action_reuse_enabled and self.args.live and self.args.operator_stop_only
+                        and not (self.args.long_route or taught_path_audit.get("enabled"))
+                        and not (job.motion_prefetch or job.settle_prefetch)
+                        and not (job.operator_visual_hint or job.operator_direction_prior)
+                        and not goal_visual_profile
+                    ),
                     poses=job.poses,
                     route_intent_direction=planner_direction,
                     strict_route_intent=bool(
@@ -4423,6 +4617,15 @@ class V70LiveNavNode(Node):
                         self.planner.startup_similarities(job.observations[-1], planner_goal_image),
                         continuing=not first,
                     )
+                if (
+                    self._model_bearing_allowed(job, result["directional_recovery_gate"])
+                    and not (operator_guidance_direction or goal_visual_profile)
+                    and not (result["abstained"] or taught_path_audit.get("enabled"))
+                ):
+                    result["model_bearing"] = startup_bearing(
+                        self.planner.startup_similarities(job.observations[-1], planner_goal_image),
+                        continuing=True,
+                    )
                 result["visual_bearing"] = visual_bearing
                 result["visual_goal_proximity"] = visual_goal_proximity(
                     visual_bearing,
@@ -4430,6 +4633,12 @@ class V70LiveNavNode(Node):
                         result["dino"]["current_goal_cosine_distance"]
                     ),
                 )
+                if getattr(self.args, "curve_timing", False) and job.prior_bend is not None:
+                    from v70_curve_timing import assess
+                    result["curve_timing"] = assess(
+                        self.planner, job, result, planner_goal_image, self.follower.config,
+                        persistent_planner_module.SPACING_M, VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD,
+                    )
                 result["taught_path_guide"] = taught_path_audit
                 result["operator_visual_hint"] = dict(operator_hint)
                 result["planner_route_intent_direction"] = (
@@ -4450,6 +4659,9 @@ class V70LiveNavNode(Node):
                     completed_time=time.monotonic(),
                     error=f"{type(exc).__name__}: {exc}",
                 )
+            finally:
+                if self.long_guide and (job.motion_prefetch or job.settle_prefetch):
+                    recovery_visual_direction, recovery_visual_streak, recovery_visual_misses = prior_visual
             self.output_queue.put(output)
 
     def _stationary_since_snapshot(
@@ -5123,6 +5335,50 @@ class V70LiveNavNode(Node):
         )
         return False
 
+    def _curve_needs_fresh_check(self) -> bool:
+        # A bend exists only after the normal plan and action gates have passed.
+        # Defer speculative work for this prefix. The next accepted observation
+        # must independently satisfy curve_request, including odometry checks.
+        return bool(
+            getattr(self.args, "curve_fresh_check", False)
+            and self.previous_bend is not None
+            and self.previous_bend.key[2] == self.interlock_generation
+            and self.previous_bend.key[0] == self.route.index
+        )
+
+    def _short_drive_blocked(self, command, now: float) -> bool:
+        """A rejected drive without useful progress cannot hand off or replay."""
+        if not (command.complete and not command.fault
+                and os.environ.get("V70_SHORT_BLOCK_RETRY") == "1"
+                and self.args.live and self.args.operator_stop_only
+                and not (self.args.long_route or self.long_guide)
+                and self.args.execution_policy == "realrobot"):
+            return False
+        if not (command.replan_required and command.reason == "drive_safety_handshake_replan"):
+            self._blocked_drives = 0
+            return False
+        self._blocked_drives = getattr(self, "_blocked_drives", 0) + 1
+        # Take the first fresh look immediately. After repeated no-motion
+        # refusals, space out new snapshots using the existing stall window.
+        delay = min(ROLLING_PREFETCH_MAX_AGE_S,
+                    (self._blocked_drives - 1) * self.follower.config.safety_block_timeout_s)
+        self._blocked_until = now + delay
+        self.last_non_abstained_action = None
+        self.rolling_prefetch_after = None
+        self._log("blocked_drive_fresh_retry", consecutive=self._blocked_drives, delay_s=delay)
+        return True
+
+    def _wait_at_prefetch_endpoint(self) -> bool:
+        """Do not add speculative travel beyond an approved prefix."""
+        return bool(
+            getattr(self.args, "wait_for_prefetch", False)
+            and self.args.execution_policy == "realrobot"
+            and self.args.operator_stop_only
+            and self.plan_inflight
+            and (self.inflight_plan_motion_prefetch or self.inflight_plan_settle_prefetch)
+            and not self.pending_execution_actions
+        )
+
     def _start_inflight_forward_bridge(
         self,
         *,
@@ -5134,6 +5390,8 @@ class V70LiveNavNode(Node):
         """Use one short straight step while the already-started plan finishes."""
 
         if not self.action_reuse_enabled:
+            return None
+        if self._wait_at_prefetch_endpoint():
             return None
 
         sequence = self.inflight_plan_sequence
@@ -5570,6 +5828,8 @@ class V70LiveNavNode(Node):
         output: PlanningOutput,
         now: float,
     ) -> None:
+        prev_progress, self.curve_progress = self.curve_progress, None
+        previous_bend, self.previous_bend = self.previous_bend, None
         prior = self.startup_target
         self.startup_target = None
         self.plan_inflight = False
@@ -5637,7 +5897,11 @@ class V70LiveNavNode(Node):
                 drift_yaw=drift_yaw,
             )
         )
-        if prefetched and age > ROLLING_PREFETCH_MAX_AGE_S:
+        # Skipping visual confirmation cannot license the uncorrected motion.
+        incomplete_heading = bool(
+            ((result.get("mirror_consensus") or {}).get("heading") or {}).get("budget_skip")
+        )
+        if prefetched and (age > ROLLING_PREFETCH_MAX_AGE_S or incomplete_heading):
             self.settle_prefetch_after = None
             self.rolling_prefetch_after = None
             self.target_visual_recheck_active = False
@@ -5652,7 +5916,8 @@ class V70LiveNavNode(Node):
                 settle_prefetch=bool(output.job.settle_prefetch),
                 motion_prefetch=bool(output.job.motion_prefetch),
                 age_s=age,
-                reason="rolling_prefetch_age_limit",
+                reason=("prefetch_visual_budget" if incomplete_heading
+                        else "rolling_prefetch_age_limit"),
             )
             return
         if age > self.args.planner_timeout:
@@ -5661,6 +5926,18 @@ class V70LiveNavNode(Node):
                 EXIT_PLANNER,
             )
             return
+        if self.long_guide and prefetched:
+            audit = result.get("taught_path_guide") or {}
+            if (not self.args.segment_prefetch or output.job.settle_prefetch
+                    or self.follower.active or self.pending_execution_actions
+                    or output.job.segment_snapshot != self.active_anchor
+                    or output.job.interlock_generation != self.interlock_generation
+                    or result.get("abstained", True) or result.get("segment_refresh")
+                    or not self.long_guide.same_segment(self.active_anchor, latest, audit)):
+                self._publish_zero()
+                self.next_plan_time = now
+                self._log("segment_prefetch_requires_stationary_plan", sequence=output.job.sequence)
+                return
         if self._handle_target_visual_recheck(
             output=output,
             result=result,
@@ -6015,45 +6292,6 @@ class V70LiveNavNode(Node):
             result.get("taught_path_guide", {})
         )
         taught_path_audit = summary["taught_path_guide"]
-        if (
-            not self.long_guide and taught_path_audit.get("junction_landmark_relocalized")
-            and not self.outdoor_junction_forward_turn_committed
-        ):
-            # This real-robot landmark is the recurring T junction where the
-            # learned route progress used to remain stuck around frame 20.
-            # Execute the demonstrated topology explicitly: enter the junction
-            # straight, then begin the right arc.  Independent follower and
-            # Safe Bridge contracts still validate and gate every command.
-            junction_actions = np.asarray(
-                [
-                    [0.35, 0.0, 0.0],
-                    [0.28, -0.018, -0.12],
-                    [0.25, -0.018, -0.18],
-                    [0.24, -0.018, -0.20],
-                ],
-                dtype=np.float32,
-            )
-            result["selected_actions_h4"] = junction_actions
-            result["selected_first_action"] = junction_actions[0].copy()
-            result["abstained"] = False
-            summary["selected_actions_h4"] = junction_actions.tolist()
-            summary["selected_first_action"] = junction_actions[0].tolist()
-            summary["abstained"] = False
-            summary["selection_reason"] = (
-                "outdoor_junction_visual_landmark_forward_then_right"
-            )
-            summary["outdoor_junction_action_override"] = {
-                "active": True,
-                "landmark_frame": OUTDOOR_JUNCTION_LANDMARK_FRAME,
-                "execution": "forward_then_right",
-                "actions_h4": junction_actions.tolist(),
-            }
-            self.outdoor_junction_forward_turn_committed = True
-            self._log(
-                "outdoor_junction_forward_then_right_committed",
-                landmark_frame=OUTDOOR_JUNCTION_LANDMARK_FRAME,
-                actions_h4=junction_actions.tolist(),
-            )
         taught_local_goal_active = bool(
             taught_path_audit.get("enabled")
             and int(taught_path_audit.get("planning_goal_anchor", 0))
@@ -6421,7 +6659,9 @@ class V70LiveNavNode(Node):
             or abs(taught_left_m) >= 0.12
         )
         if (
-            not corridor_active
+            # A steering seed must not undo the uncertain-entry yaw clamp.
+            not taught_entry_heading_guard
+            and not corridor_active
             and not bool(summary.get("abstained"))
             and taught_direction in (-1, 1)
             and (
@@ -6827,7 +7067,7 @@ class V70LiveNavNode(Node):
                     # H1 has already passed the same forward, curvature and
                     # route checks. The second shaping pass preserves the full
                     # model H1 distance while reducing yaw only as needed to
-                    # keep a short action in DRIVE. Drop the stale far color
+                    # keep a short action in DRIVE. Drop the stale far visual
                     # lock so the normal goal-conditioned model can reacquire.
                     self.target_visual_locked = False
                     self.target_visual_trusted_scale_ratio = None
@@ -7341,6 +7581,202 @@ class V70LiveNavNode(Node):
                 "prefix_steps": int(model_turn_prefix.shape[0]),
                 "model_turn_gain": model_turn_audit,
             }
+        # Keep a confirmed straight first stride. Do not bind future replans.
+        phase_info = (result.get("mirror_consensus") or {}).get("amplitude") or {}
+        deferred = bool(getattr(self.args, "ltwm_phases", False)
+                        and phase_info.get("changed") and phase_info.get("phase_selected")
+                        and phase_info["phases"].get("family") == "deferred")
+        pursuit_yaw = None
+        if (
+            not deferred and self.args.turn_lookahead and self.action_reuse_enabled
+            and self.args.live and self.args.operator_stop_only and stationary
+            and not (self.args.long_route or taught_path_audit.get("enabled"))
+            and not (output.job.motion_prefetch or output.job.settle_prefetch)
+            and not (output.job.operator_visual_hint or output.job.operator_direction_prior)
+            and not (visual_frame_conflict or self.approach_mode or self.precision_goal_hold)
+            and prefix_audit.get("reason") in {
+                "single_step_default", "gated_h2_fallback", "coherent_h2",
+            }
+        ):
+            pursuit_yaw = lookahead_yaw(
+                execution_prefix[0], summary.get("selected_waypoints_h4_m"), visual_bearing,
+                directions=(
+                    *visual_frame_directions, visual_direction, self.route_intent_direction,
+                    planner_execution_direction, taught_execution_direction,
+                ),
+                min_offset=VISUAL_TURN_OVERRIDE_MIN_CENTER_OFFSET,
+                tolerance=self.follower.config.turn_tolerance_rad,
+                deadband=self.follower.config.drive_steering_deadband_rad,
+                limit=VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD,
+            )
+        model_yaw = None
+        if (
+            not deferred and pursuit_yaw is None and result.get("model_bearing")
+            and self._model_bearing_allowed(output.job, recovery_gate)
+            and stationary and not visual_frame_conflict
+            and not (taught_path_audit.get("enabled") or self.precision_goal_hold
+                     or visual_proximity.get("precision_hold"))
+            and prefix_audit.get("reason") in {
+                "single_step_default", "gated_h2_fallback", "coherent_h2",
+            }
+            and visual_turn_override_allowed(
+                confirmed_direction=autonomous_visual_direction,
+                center_x_norm=recovery_gate.get("center_x_norm"),
+                minimum_center_offset=DIRECTIONAL_RECOVERY_MIN_CENTER_OFFSET,
+                motion_prefetch=False,
+                observed_scale_ratio=visual_proximity.get("scale_ratio"),
+                minimum_scale_ratio=TARGET_LOCK_ACQUIRE_SCALE_RATIO,
+            )
+        ):
+            model_yaw = model_bearing_yaw(
+                execution_prefix[0], result["model_bearing"], visual_bearing,
+                endpoint_y=selected_endpoint_y_m, direction=autonomous_visual_direction,
+                directions=(*visual_frame_directions, self.route_intent_direction,
+                            planner_execution_direction, taught_execution_direction),
+                limit=VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD,
+            )
+            pursuit_yaw = model_yaw
+        if result.get("model_bearing"):
+            summary["model_bearing"] = result["model_bearing"]
+        next_progress = next_bend = curve_yaw = None
+        job = output.job
+        if (
+            not deferred and self.args.curve_tracking and pursuit_yaw is None
+            and self.action_reuse_enabled and self.args.live and self.args.operator_stop_only
+            and stationary and not result["abstained"]
+            and not (self.args.long_route or taught_path_audit.get("enabled"))
+            and not (job.motion_prefetch or job.settle_prefetch)
+            and not (job.operator_visual_hint or job.operator_direction_prior)
+            and not (visual_frame_conflict or self.approach_mode or self.precision_goal_hold)
+            and not recovery_gate.get("reliable_centered_visual")
+            and prefix_audit.get("reason") in {
+                "single_step_default", "gated_h2_fallback", "coherent_h2",
+            }
+        ):
+            curve_key = (job.route_index, job.goal_sha256, job.interlock_generation)
+            if self.args.curve_require_progress:
+                next_progress, advancing = update_progress(
+                    prev_progress, curve_key, job.sequence,
+                    float(result["nomad"]["temporal_distance"]),
+                    len(summary.get("selected_waypoints_h4_m") or []),
+                )
+                supported = bool(advancing or autonomous_visual_direction in (-1, 1))
+                summary["curve_progress"] = {
+                    "advancing": bool(advancing), "supported": supported,
+                    "initial": next_progress.initial if next_progress else None,
+                }
+                if not supported:
+                    previous_bend = None
+            next_bend, curve_yaw = curve_request(
+                previous_bend,
+                common_arc=getattr(self.args, "curve_common_arc", False),
+                tolerance=(self.follower.config.turn_tolerance_rad
+                           if self.args.curve_progress_guard else 0.),
+                metrics=(float(result["dino"]["current_goal_cosine_distance"]),
+                         float(result["nomad"]["temporal_distance"]))
+                if self.args.curve_progress_guard else None,
+                key=curve_key,
+                sequence=job.sequence, image=job.image_sha256[-1],
+                pose=(latest.x, latest.y, latest.yaw), action=execution_prefix[0],
+                points=summary.get("selected_waypoints_h4_m"),
+                directions=(*visual_frame_directions, visual_direction,
+                            self.route_intent_direction, planner_execution_direction,
+                            taught_execution_direction, autonomous_visual_direction),
+                deadband=self.follower.config.drive_steering_deadband_rad,
+                limit=VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD,
+            )
+            if curve_yaw is not None and getattr(self.args, "curve_timing", False):
+                from v70_curve_timing import supports
+                probe = result.get("curve_timing")
+                accepted = supports(probe, curve_yaw, self.follower.config.turn_tolerance_rad)
+                self._log("curve_timing_check", sequence=job.sequence, accepted=accepted,
+                          requested_yaw=curve_yaw, decision=(probe or {}).get("decision"))
+                if not accepted:
+                    next_bend = replace(next_bend, tracking=False)
+                    curve_yaw = None
+            pursuit_yaw = curve_yaw
+        if pursuit_yaw is not None:
+            # H2 is relative to the unmodified H1. Reobserve before moving again.
+            distance = math.hypot(*execution_prefix[0, :2])
+            summary["turn_lookahead"] = {
+                "source": ("curve_tracking" if curve_yaw is not None else
+                           "model_bearing" if model_yaw is not None else "h4_pursuit"),
+                "original_prefix": prefix_audit["reason"],
+                "original_action": execution_prefix[0].tolist(),
+                "requested_yaw_rad": pursuit_yaw,
+            }
+            execution_prefix = np.array([[
+                distance * math.cos(pursuit_yaw), distance * math.sin(pursuit_yaw), pursuit_yaw,
+            ]], dtype=np.float32)
+            prefix_audit = {
+                "schema": "v70_directional_execution_prefix_v1",
+                "enabled": True, "active": True, "reason": "turn_lookahead",
+                "prefix_steps": 1, "turn_lookahead": summary["turn_lookahead"],
+            }
+        heading = (result.get("mirror_consensus") or {}).get("heading") or {}
+        if (heading.get("mode") and (stationary or prefetched) and not deferred and not result["abstained"]
+                and not (self.approach_mode or self.precision_goal_hold or self.long_guide
+                         or self.args.long_route
+                         or visual_frame_conflict or visual_direction or visual_frame_directions
+                         or self.route_intent_direction or autonomous_visual_direction
+                         or planner_execution_direction or taught_execution_direction
+                         or far_target_model_reacquire or taught_path_audit.get("enabled"))
+                and not (result.get("startup_alignment") or {}).get("valid")
+                and not (result.get("model_bearing") or {}).get("valid")
+                and prefix_audit.get("reason") in ("single_step_default","gated_h2_fallback",
+                                                   "coherent_h2","turn_lookahead")):
+            from v70_view_heading import steer
+            if self._inside_turn is not None and heading.get("mode") == "bend":
+                from v70_flank import postpone
+                heading = postpone(heading,self._inside_turn,self.follower.config,now)
+                summary["inside_turn"] = heading.get("flank")
+            self._ltwm_alignment, updated = steer(
+                job,getattr(self,"_ltwm_alignment",None),heading,latest,execution_prefix,
+                self.follower.config,VISUAL_TURN_OVERRIDE_MAX_ABS_YAW_RAD,
+                ROLLING_PREFETCH_MAX_YAW_RAD if prefetched else None)
+            summary["ltwm_heading"] = dict(heading,changed=updated is not None)
+            if updated is not None:
+                prefix_audit = dict(enabled=True,active=True,prefix_steps=1,reason="ltwm_heading",ltwm_heading=True,
+                                    previous=prefix_audit.get("reason"),original=execution_prefix[0].tolist())
+                execution_prefix = updated
+                next_bend = None
+        if (self._inside_turn is not None and os.environ.get("V70_TANGENT_CHECK") == "1"
+                and self.action_reuse_enabled and not result["abstained"] and (stationary or prefetched)
+                and not (self.approach_mode or self.precision_goal_hold or self.long_guide
+                    or self.args.long_route or job.visual_recheck_only or not job.motion_authorized_at_snapshot
+                    or visual_frame_conflict or visual_direction or visual_frame_directions
+                    or job.operator_visual_hint or job.operator_direction_prior
+                    or self.route_intent_direction or autonomous_visual_direction
+                    or planner_execution_direction or taught_execution_direction
+                    or far_target_model_reacquire or taught_path_audit.get("enabled"))
+                and prefix_audit.get("reason") in ("single_step_default","gated_h2_fallback",
+                                                   "coherent_h2","turn_lookahead","ltwm_heading")):
+            from v70_tangent import local_points,propose
+            supplement = os.environ.get("V70_CLEAR_STEP") == "1" and self.args.operator_stop_only and self.args.live
+            from_heading = prefix_audit.get("reason") == "ltwm_heading"
+            correction = None
+            if not from_heading or supplement:
+                correction = propose(local_points(self._inside_turn,now),execution_prefix[0],self.follower.config)
+            if from_heading and correction is not None and correction[0][0,2] * execution_prefix[0,2] <= 0:
+                correction = None
+            if (correction is None and supplement and stationary and not prefetched and not deferred
+                    and getattr(self, "_blocked_drives", 0) > 0
+                    and not (result.get("startup_alignment") or {}).get("valid")
+                    and not (result.get("model_bearing") or {}).get("valid")):
+                from v70_clear_step import alternative
+                alternative_step = alternative(result, local_points(self._inside_turn, now, include_rear=True),
+                                               execution_prefix[0], self.follower.config)
+                if alternative_step is not None:
+                    execution_prefix, review = alternative_step
+                    prefix_audit = dict(enabled=True, active=True, prefix_steps=1, reason="clear_step",
+                                        previous=prefix_audit.get("reason"), review=review)
+                    self._ltwm_alignment = None
+                    next_bend = None
+            if correction is not None:
+                execution_prefix,clearance = correction
+                prefix_audit = dict(enabled=True,active=True,prefix_steps=1,reason="clearance_tangent",
+                                    previous=prefix_audit.get("reason"),clearance=clearance)
+                next_bend = None
         arc_fit_audits: list[dict[str, Any]] = []
         first_arc_change: int | None = None
         fitted_first_action: np.ndarray | None = None
@@ -7468,6 +7904,18 @@ class V70LiveNavNode(Node):
                 "runtime_reason": "defer_until_final_prefix",
             },
         }
+        if (os.environ.get("V70_HANDOFF_CLEARANCE") == "1" and self._inside_turn is not None
+                and prefix_audit.get("reason") == "coherent_h2" and len(execution_prefix) == 2
+                and not result["abstained"] and job.motion_authorized_at_snapshot
+                and (stationary or prefetched) and not deferred
+                and not (job.visual_recheck_only or visual_frame_conflict or visual_direction
+                         or visual_frame_directions or job.operator_visual_hint or job.operator_direction_prior
+                         or self.route_intent_direction or autonomous_visual_direction
+                         or planner_execution_direction or taught_execution_direction
+                         or far_target_model_reacquire or taught_path_audit.get("enabled"))
+                and not (result.get("startup_alignment") or {}).get("valid")
+                and not (result.get("model_bearing") or {}).get("valid")):
+            prefix_audit["can_review_handoff"] = True
         self.short_buffered_prefetch_allowed = False
         self.pending_execution_actions = [
             action.copy() for action in execution_prefix[1:]
@@ -7518,7 +7966,15 @@ class V70LiveNavNode(Node):
                 f"selected_action_rejected:{start.reason}"
             )
             return
-        if startup_yaw is not None and visual_turn_audit.get("active"):
+        self.curve_progress = next_progress
+        self.previous_bend = next_bend
+        fresh_check = self._curve_needs_fresh_check()
+        if fresh_check:
+            self._log("curve_endpoint_observation_requested", sequence=job.sequence)
+        if pursuit_yaw is not None or fresh_check or prefix_audit.get("reason") == "clear_step":
+            self.last_non_abstained_action = None
+            self.rolling_prefetch_after = None
+        elif startup_yaw is not None and visual_turn_audit.get("active"):
             # An image-specific arc must not become a replay or bridge seed.
             self.last_non_abstained_action = None
             if first:
@@ -7534,6 +7990,10 @@ class V70LiveNavNode(Node):
                     generation=output.job.interlock_generation,
                 )
                 self.rolling_prefetch_after = None
+        elif (prefix_audit.get("reason") == "clearance_tangent"
+              and prefix_audit.get("previous") == "ltwm_heading"):
+            # A local detour is only supported by the current cloud.
+            self.last_non_abstained_action = None
         else:
             self.last_non_abstained_action = execution_action.copy()
         self.last_non_abstained_action_time = now
@@ -7559,6 +8019,7 @@ class V70LiveNavNode(Node):
         """
         if (
             self.args.rolling_plan_prefetch
+            and not self.long_guide
             and should_handoff_ready_plan_without_settle(
                 command,
                 interlock_allows_motion=interlock,
@@ -7959,10 +8420,12 @@ class V70LiveNavNode(Node):
             # Prefer a newer fully validated plan at every real action
             # endpoint. If none is ready, the old bounded prefix continues
             # below without inserting a zero command.
-            command = self._handoff_ready_plan_at_drive_endpoint(
-                command, latest, now, interlock,
-            )
-            if should_continue_prefix_without_settle(
+            blocked_drive = self._short_drive_blocked(command, now)
+            if not blocked_drive:
+                command = self._handoff_ready_plan_at_drive_endpoint(
+                    command, latest, now, interlock,
+                )
+            if not blocked_drive and should_continue_prefix_without_settle(
                 command,
                 pending_actions=len(self.pending_execution_actions),
                 interlock_allows_motion=interlock,
@@ -7971,6 +8434,25 @@ class V70LiveNavNode(Node):
                 completed_step = self.execution_prefix_step
                 completed_progress_m = command.progress_m
                 next_action = self.pending_execution_actions.pop(0)
+                # A second step can enter a newly observed obstruction after H1.
+                # Consult fresh body-frame points only for a continuous, gated
+                # two-step prefix. Keep all stop and collision checks downstream.
+                handoff_adjustment = None
+                if (os.environ.get("V70_HANDOFF_CLEARANCE") == "1"
+                        and self._inside_turn is not None and completed_step == 1
+                        and self.action_reuse_enabled and not self.pending_execution_actions
+                        and self.args.operator_stop_only and not self.args.long_route
+                        and not (self.approach_mode or self.long_guide or self.precision_goal_hold
+                                 or self.route_intent_direction or self.external_control_rebase_pending)
+                        and (self.execution_prefix_audit or {}).get("can_review_handoff")
+                        and (self.execution_prefix_audit or {}).get("reason") == "coherent_h2"):
+                    from v70_tangent import local_points, propose
+                    correction = propose(local_points(self._inside_turn, now), next_action,
+                                         self.follower.config)
+                    if correction is not None:
+                        revised, handoff_adjustment = correction
+                        handoff_adjustment["original"] = next_action.tolist()
+                        next_action = revised[0]
                 self.follower.reset("continuous_prefix_handoff")
                 self.execution_prefix_step += 1
                 self.rolling_prefetch_after = now
@@ -7992,6 +8474,7 @@ class V70LiveNavNode(Node):
                 )
                 self._log(
                     "directional_prefix_continuous_handoff",
+                    **({"handoff_adjustment": handoff_adjustment} if handoff_adjustment else {}),
                     completed_prefix_step=completed_step,
                     completed_progress_m=completed_progress_m,
                     execution_prefix_step=self.execution_prefix_step,
@@ -8037,6 +8520,8 @@ class V70LiveNavNode(Node):
                 and not self.precision_goal_hold
                 and self.args.operator_stop_only
                 and self.plan_inflight
+                and not blocked_drive
+                and not self._wait_at_prefetch_endpoint()
                 and self._start_last_valid_action_replay(
                     summary=dict(self.last_plan_summary or {}),
                     latest=latest,
@@ -8098,7 +8583,9 @@ class V70LiveNavNode(Node):
             )
             if (
                 self.args.rolling_plan_prefetch
+                and not self._curve_needs_fresh_check()
                 and self.rolling_prefetch_after is not None
+                and self._segment_window_open(command, latest)
                 and rolling_motion_prefetch_ready(
                     command,
                     action_elapsed_s=max(
@@ -8135,6 +8622,8 @@ class V70LiveNavNode(Node):
                 )
             if (
                 self.args.settle_plan_prefetch
+                and not self._curve_needs_fresh_check()
+                and not (self.execution_prefix_audit or {}).get("turn_lookahead")
                 and self.startup_target is None
                 and not self.settle_prefetch_suspended
                 and command.phase is FollowerPhase.SETTLE
@@ -8150,6 +8639,7 @@ class V70LiveNavNode(Node):
                 )
             if (
                 self.args.settle_plan_prefetch
+                and not self._curve_needs_fresh_check()
                 and not self.settle_prefetch_suspended
                 and self.settle_prefetch_after is not None
                 and command.phase is FollowerPhase.SETTLE
@@ -8228,7 +8718,8 @@ class V70LiveNavNode(Node):
                 )
                 if command.replan_required:
                     preserve_prefetch = (
-                        should_preserve_prefetched_plan_after_partial_completion(
+                        not blocked_drive
+                        and should_preserve_prefetched_plan_after_partial_completion(
                             inflight_sequence=(
                                 self.inflight_plan_sequence
                             ),

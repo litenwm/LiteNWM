@@ -34,11 +34,20 @@ def select_anchors(rows, spacing):
     return selected
 
 
-def prepare(source: Path, destination: Path, spacing: float = 1.0) -> Path:
+def prepare(source: Path, destination: Path, spacing: float = 1.0, *,
+            start_index: int | None = None) -> Path:
     source = source.resolve()
     if destination.exists():
         raise FileExistsError(f"choose a new package directory: {destination}")
     rows = read_poses(source / "frames.jsonl")
+    if start_index is not None:
+        if type(start_index) is not int or start_index < 0:
+            raise ValueError("start index must be a nonnegative recorded frame index")
+        rows = [row for row in rows if row["index"] >= start_index]
+        if not rows or rows[0]["index"] != start_index:
+            raise ValueError("start index absent from teach recording")
+        if len(rows) < 4:
+            raise ValueError("need at least four teach frames from the selected start")
     anchors = select_anchors(rows, spacing)
     goal = source / "goal.jpg"
     goal_sha = digest(goal)
@@ -87,5 +96,7 @@ if __name__ == "__main__":
     parser.add_argument("teach_run", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--spacing", type=float, default=1.0, help="anchor spacing in metres")
+    parser.add_argument("--start-index", type=int, default=None,
+                        help="First recorded frame at the intended physical start. Keep the suffix only.")
     args = parser.parse_args()
-    print(prepare(args.teach_run, args.output, args.spacing))
+    print(prepare(args.teach_run, args.output, args.spacing, start_index=args.start_index))

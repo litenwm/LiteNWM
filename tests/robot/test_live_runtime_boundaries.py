@@ -74,7 +74,8 @@ class Camera:
     def stop(self):pass
 
 
-def test_production_live_node_initializes_and_shuts_down(ros,tmp_path,monkeypatch):
+@pytest.mark.parametrize("entry", [None, -1, 1, "confirmed"])
+def test_production_live_node_initializes_and_shuts_down(ros,tmp_path,monkeypatch,entry):
     nav=ros.nav
     goal=tmp_path/'goal.jpg';Image.new('RGB',(64,64),(10,20,30)).save(goal)
     route_data=json.loads((ROOT/'robot/goal.example.json').read_text(encoding='utf-8'))
@@ -131,6 +132,31 @@ def test_production_live_node_initializes_and_shuts_down(ros,tmp_path,monkeypatc
                 settle_prefetch=False,motion_prefetch=False)
             return nav.PlanningOutput(job=job,result=result,completed_time=now)
         fill_pose(0.)
+        if entry is not None:
+            # Inject the anchor metadata produced by the planner worker.
+            node.args.execution_policy = "realrobot"
+            node.args.long_route = True
+            node.long_guide = SimpleNamespace(paths=[goal,goal])
+            node.long_anchor_hashes = (nav.sha256_file(goal),)*2
+            node.long_goal_sha = nav.sha256_file(goal)
+            out = make_output(0,False)
+            sign = 1 if entry == "confirmed" else entry
+            out.result["taught_path_guide"] = dict(
+                enabled=True, progress_anchor=0, planning_goal_anchor=1,
+                planning_goal_sha256=node.long_anchor_hashes[1], matched_anchor=0,
+                progress_match_reason="strong_match" if entry=="confirmed" else "unconfirmed_match",
+                match_score=100. if entry=="confirmed" else 0.,
+                route_intent_direction=sign,route_intent_yaw_change_rad=sign*.2,
+                route_intent_left_m=sign*.15,route_intent_trusted=True)
+            node._handle_plan_output(out,time.monotonic())
+            assert node.follower.active, node.fault_reason
+            action=out.result["selected_actions_h4"][0]
+            if entry=="confirmed":
+                assert action[2] == pytest.approx(.12)
+            else:
+                assert out.result["taught_path_guide"]["entry_heading_guard"]["active"]
+                assert abs(action[2]) <= .015 and abs(action[1]) <= .005
+            return
         node._handle_plan_output(make_output(0,False),time.monotonic())
         assert node.follower.active, node.last_plan_summary
         assert node.fresh_plan_gate.last_consumed_sequence==0
@@ -162,8 +188,9 @@ def test_production_live_node_initializes_and_shuts_down(ros,tmp_path,monkeypatc
     assert (tmp_path/'STOP').exists()
 
 
-@pytest.mark.parametrize("startup", [False, True])
-def test_realrobot_replay_bound_excludes_startup_arcs(ros,tmp_path,monkeypatch,startup):
+@pytest.mark.parametrize("mode", ["normal", "startup", "lookahead", "model", "curve"])
+def test_realrobot_replay_bound_excludes_visual_arcs(ros,tmp_path,monkeypatch,mode):
+    startup,lookahead=mode=="startup",mode=="lookahead"
     nav=ros.nav
     goal=tmp_path/'goal.jpg';Image.new('RGB',(64,64),(10,20,30)).save(goal)
     route_data=json.loads((ROOT/'robot/goal.example.json').read_text(encoding='utf-8'))
@@ -173,6 +200,9 @@ def test_realrobot_replay_bound_excludes_startup_arcs(ros,tmp_path,monkeypatch,s
         '--live','--operator-stop-only','--cem-iterations','1','--live-max-vx','0.30',
         '--execution-policy','realrobot','--last-valid-replay-max-repeats','1',
         *(['--startup-alignment'] if startup else []),
+        *(['--turn-lookahead'] if lookahead else []),
+        *(['--model-bearing'] if mode=='model' else []),
+        *(['--curve-tracking'] if mode=='curve' else []),
         '--output-dir',str(tmp_path/'run'),
         '--stop-file',str(tmp_path/'STOP'),'--arm-file',str(tmp_path/'ARM'),
         '--ready-file',str(tmp_path/'READY')])
@@ -199,6 +229,19 @@ def test_realrobot_replay_bound_excludes_startup_arcs(ros,tmp_path,monkeypatch,s
             # and all execution checks must still apply.
             result['visual_bearing'] = dict(valid=False, reason='insufficient_unique_endpoint_frames')
             result['startup_alignment'] = dict(valid=True, bearing_rad=-.45)
+            if lookahead or mode=="model":
+                result['visual_bearing'] = dict(valid=True, direction=-1, center_x_norm=.8,
+                                                consensus_count=3, observed_frame_count=4, opposing_count=0)
+                if mode=="model":
+                    result['visual_bearing'].update(center_x_norm=.64, bearing_rad=-.16)
+                    result['directional_recovery_gate']=dict(
+                        confirmed_visual_direction=-1,center_x_norm=.64,bearing_rad=-.16)
+                    result['visual_goal_proximity']=dict(scale_ratio=.2)
+                    result['model_bearing']=dict(valid=True,bearing_rad=-.32)
+                if not abstained:
+                    actions[1:, 1] = [-.01, -.05, -.10]
+            if mode == "curve" and not abstained:
+                actions[1:, 1] = [-.01, -.05, -.10]
             def summary(r):
                 return {'abstained':r['abstained'],'selection_reason':r['selection_reason'],
                     'selected_first_action':r['selected_first_action'].tolist(),
@@ -207,7 +250,7 @@ def test_realrobot_replay_bound_excludes_startup_arcs(ros,tmp_path,monkeypatch,s
             node.planner.summary=summary
             job=nav.PlanningJob(sequence=sequence,route_index=0,goal_name='your-target',
                 goal_path=goal,goal_sha256=nav.sha256_file(goal),observations=images,
-                image_sha256=('0','1','2','3'),poses=tuple(node.odom.samples)[-4:],
+                image_sha256=('0','1','2',str(sequence)),poses=tuple(node.odom.samples)[-4:],
                 visual_observations=images,visual_image_sha256=('0','1','2','3'),
                 visual_poses=tuple(node.odom.samples)[-4:],history_source='fresh_endpoint',
                 snapshot_time=now-.005,snapshot_pose=nav.Pose2D(now-.005,x,0.,0.),
@@ -219,6 +262,34 @@ def test_realrobot_replay_bound_excludes_startup_arcs(ros,tmp_path,monkeypatch,s
         node._handle_plan_output(make_output(0,False),time.monotonic())
         assert node.follower.active, node.last_plan_summary
         assert node.fresh_plan_gate.last_consumed_sequence==0
+        if mode == "curve":
+            assert not node.last_plan_summary.get("turn_lookahead")
+            node.follower.reset("verified_endpoint")
+            fill_pose(.12)
+            node._handle_plan_output(make_output(1,False,.12),time.monotonic())
+            assert node.last_plan_summary["turn_lookahead"]["source"] == "curve_tracking"
+            assert node.follower.active and not node.pending_execution_actions
+            assert node.last_non_abstained_action is None
+            node.follower.reset("verified_endpoint")
+            fill_pose(.24)
+            node._handle_plan_output(make_output(2,True,.24),time.monotonic())
+            assert not node.follower.active and node.previous_bend is None
+            return
+        if lookahead or mode=="model":
+            assert node.last_plan_summary["turn_lookahead"]["source"] == (
+                "model_bearing" if mode=="model" else "h4_pursuit"
+            )
+            assert node.execution_prefix_audit['reason']=='turn_lookahead'
+            assert node.last_plan_summary['turn_lookahead']['requested_yaw_rad'] < -.05
+            assert node.last_non_abstained_action is None
+            assert node.pending_execution_actions == []
+            assert node.rolling_prefetch_after is None
+            node.follower.reset('verified_endpoint')
+            fill_pose(.12)
+            node._handle_plan_output(make_output(1,True,.12),time.monotonic())
+            assert not node.follower.active
+            assert node.fresh_plan_gate.last_consumed_sequence==0
+            return
         if startup:
             assert node.startup_target is not None
             assert node.last_non_abstained_action is None
@@ -254,7 +325,8 @@ def test_realrobot_replay_bound_excludes_startup_arcs(ros,tmp_path,monkeypatch,s
     assert (tmp_path/'STOP').exists()
 
 
-def test_portable_route_follows_geometry_regardless_of_frame_numbers(ros, tmp_path):
+@pytest.mark.parametrize("portable", [True, False])
+def test_route_follows_geometry_regardless_of_frame_numbers(ros, tmp_path, portable):
     nav = ros.nav
     frames = tmp_path / "path_frames"
     frames.mkdir()
@@ -267,13 +339,13 @@ def test_portable_route_follows_geometry_regardless_of_frame_numbers(ros, tmp_pa
         names.append(name)
         rows.append(dict(kind='frame', index=number, pose=dict(x_m=float(i), y_m=0., yaw_rad=0.)))
     (tmp_path/'frames.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
-    guide = nav.TaughtPathGuide(tmp_path, names, portable=True)
+    guide = nav.TaughtPathGuide(tmp_path, names, portable=portable)
     current = Image.new("RGB", (64, 64))
     for i in range(6):
         _, audit = guide.select(current, nav.Pose2D(float(i), float(i), 0., 0.))
         assert audit['planning_goal_frame'] == (i+1)*23
         assert audit['route_intent_direction'] == 0
-        assert not audit['junction_landmark_relocalized']
+        assert 'junction_landmark_relocalized' not in audit
         assert audit['terminal_anchor_active'] == (i == 5)
 
 

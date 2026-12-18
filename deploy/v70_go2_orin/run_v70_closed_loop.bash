@@ -75,6 +75,38 @@ if [[ "${MIRROR_CONSENSUS}" != "off" && "${MIRROR_CONSENSUS}" != "consensus" && 
     echo "V70_MIRROR_CONSENSUS must be off, consensus or fallback" >&2
     exit 2
 fi
+# Optional single-goal extension. Never infer authorization or calibration.
+EARLY_SEARCH="${V70_LTWM_EARLY_SEARCH:-0}"
+PHASES="${V70_LTWM_PHASES:-0}"
+STARTUP_MOTION="${V70_LTWM_STARTUP_MOTION:-0}"
+if [[ "$STARTUP_MOTION" != 0 && ( "$STARTUP_MOTION" != 1 || "$PHASES" != 1 ) ]]; then
+    echo "V70_LTWM_STARTUP_MOTION must be 0 or 1 and requires V70_LTWM_PHASES" >&2
+    exit 2
+fi
+if [[ "$PHASES" != 0 && ( "$PHASES" != 1 || "$EARLY_SEARCH" != 1 ) ]]; then
+    echo "V70_LTWM_PHASES must be 0 or 1 and requires V70_LTWM_EARLY_SEARCH" >&2
+    exit 2
+fi
+if [[ "$EARLY_SEARCH" != 0 && "$EARLY_SEARCH" != 1 ]]; then
+    echo "V70_LTWM_EARLY_SEARCH must be 0 or 1" >&2
+    exit 2
+fi
+if [[ "$EARLY_SEARCH" == 1 ]]; then
+    if [[ "$MODE" != live || "$EXECUTION_POLICY" != realrobot ||
+          "$OPERATOR_STOP_ONLY" != 1 || "$MIRROR_CONSENSUS" != consensus ||
+          "${V70_LONG_ROUTE:-0}" != 0 || "${V70_LTWM_DIRECTION:-0}" != 0 ||
+          "${V70_LTWM_ARC_PROBE:-0}" != 0 || "${V70_LTWM_TURN_STRENGTH:-0}" != 0 ||
+          "$SCAN_ONLY" != 0 || "$FIXED_POOL_FAST_PATH" != 1 ]]; then
+        echo "early search requires single-goal manual realrobot, fixed pool, consensus and no other refinement" >&2
+        exit 2
+    fi
+    if [[ ! "${V70_PLANNING_WINDOW_S:-}" =~ ^[0-9]+([.][0-9]+)?$ ||
+          ! "${V70_FORWARD_GAIN:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] ||
+       ! LC_ALL=C awk -v t="$V70_PLANNING_WINDOW_S" -v g="$V70_FORWARD_GAIN" 'BEGIN {exit !(t>=0.2 && t<=12 && g>0 && g<=2)}'; then
+        echo "set calibrated V70_PLANNING_WINDOW_S and V70_FORWARD_GAIN" >&2
+        exit 2
+    fi
+fi
 if [[ "${SUPPORT_RECOVERY}" != "0" && "${SUPPORT_RECOVERY}" != "1" ]]; then
     echo "V70_SUPPORT_RECOVERY must be 0 or 1" >&2
     exit 2
@@ -260,6 +292,44 @@ POLICY_FLAG=(--execution-policy "${EXECUTION_POLICY}"
              --mirror-consensus "${MIRROR_CONSENSUS}")
 if [[ "${V70_LONG_ROUTE:-0}" == "1" ]]; then
     POLICY_FLAG+=(--long-route)
+    if [[ "$MODE" == live && "${V70_LONG_SEGMENT_PREFETCH:-0}" == 1 ]]; then
+        POLICY_FLAG+=(--segment-prefetch)
+    fi
+fi
+if [[ "${V70_CENTERED_FALLBACK:-0}" == "1" ]]; then
+    POLICY_FLAG+=(--centered-fallback)
+fi
+if [[ "${V70_MODEL_BEARING:-0}" == "1" ]]; then
+    POLICY_FLAG+=(--model-bearing)
+fi
+if [[ "${V70_LTWM_DIRECTION:-0}" == "1" && "${MIRROR_CONSENSUS}" == "consensus" &&
+      "${MODE}" == "live" && "${OPERATOR_STOP_ONLY}" == "1" &&
+      "${EXECUTION_POLICY}" == "realrobot" && "${V70_LONG_ROUTE:-0}" != "1" ]]; then
+    POLICY_FLAG+=(--ltwm-direction)
+fi
+if [[ "${V70_CURVE_TRACKING:-0}" == "1" && "${MODE}" == "live" &&
+      "${OPERATOR_STOP_ONLY}" == "1" && "${EXECUTION_POLICY}" == "realrobot" &&
+      "${V70_LONG_ROUTE:-0}" != "1" ]]; then
+    POLICY_FLAG+=(--curve-tracking)
+    if [[ "${V70_CURVE_REQUIRE_PROGRESS:-0}" == "1" ]]; then
+        POLICY_FLAG+=(--curve-require-progress)
+    fi
+    if [[ "${V70_CURVE_PROGRESS_GUARD:-1}" == "1" ]]; then
+        POLICY_FLAG+=(--curve-progress-guard)
+        if [[ "${V70_CURVE_FRESH_CHECK:-0}" == "1" &&
+              ( "${V70_ROLLING_PLAN_PREFETCH:-0}" == "1" || "${V70_SETTLE_PLAN_PREFETCH:-0}" == "1" ) ]]; then
+            POLICY_FLAG+=(--curve-fresh-check)
+            if [[ "${V70_CURVE_COMMON_ARC:-0}" == "1" ]]; then
+                POLICY_FLAG+=(--curve-common-arc)
+                if [[ "${V70_CURVE_TIMING:-0}" == "1" && "${MIRROR_CONSENSUS}" == "consensus" ]]; then
+                    POLICY_FLAG+=(--curve-timing)
+                fi
+            fi
+        fi
+    fi
+fi
+if [[ "${V70_TURN_LOOKAHEAD:-0}" == "1" ]]; then
+    POLICY_FLAG+=(--turn-lookahead)
 fi
 if [[ "${V70_STARTUP_ALIGNMENT:-0}" == "1" ]]; then
     POLICY_FLAG+=(--startup-alignment)
@@ -318,6 +388,22 @@ if [[ "${MODE}" == "live" ]]; then
     fi
     if [[ "${SETTLE_PLAN_PREFETCH}" == "1" ]]; then
         LIVE_FLAG+=(--settle-plan-prefetch)
+    fi
+    if [[ "${V70_LTWM_ARC_PROBE:-0}" == "1" && "${EXECUTION_POLICY}" == "realrobot" &&
+          "${OPERATOR_STOP_ONLY}" == "1" && "${V70_LONG_ROUTE:-0}" != "1" ]]; then
+        LIVE_FLAG+=(--ltwm-arc-probe)
+    fi
+    if [[ "${V70_LTWM_TURN_STRENGTH:-0}" == "1" && "${EXECUTION_POLICY}" == "realrobot" &&
+          "${OPERATOR_STOP_ONLY}" == "1" && "${V70_LONG_ROUTE:-0}" != "1" ]]; then
+        LIVE_FLAG+=(--ltwm-turn-strength)
+    fi
+    if [[ "$EARLY_SEARCH" == 1 ]]; then
+        LIVE_FLAG+=(--ltwm-amplitude --ltwm-execution "$V70_PLANNING_WINDOW_S" "$V70_FORWARD_GAIN" --ltwm-early-search)
+        if [[ "$PHASES" == 1 ]]; then LIVE_FLAG+=(--ltwm-phases); fi
+        if [[ "$STARTUP_MOTION" == 1 ]]; then LIVE_FLAG+=(--ltwm-startup-motion); fi
+    fi
+    if [[ "${V70_WAIT_FOR_PREFETCH:-0}" == "1" ]]; then
+        LIVE_FLAG+=(--wait-for-prefetch)
     fi
     if [[ "${ROLLING_PLAN_PREFETCH}" == "1" ]]; then
         LIVE_FLAG+=(--rolling-plan-prefetch)

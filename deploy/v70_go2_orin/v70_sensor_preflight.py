@@ -27,7 +27,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py import point_cloud2
 
-from safe_bridge_core import evaluate_ground_aware_clearance
+from safe_bridge_review import evaluate_ground_aware_clearance
 from v70_sensor_freshness import SourceStampGuard, ros_stamp_ns
 
 DEFAULT_DURATION_S = 10.0
@@ -203,6 +203,7 @@ class SensorProbe(Node):
             )
             result = evaluate_ground_aware_clearance(
                 points,
+                review_floor=os.environ.get("V70_FLOOR_REVIEW") == "1",
                 min_forward_clearance_m=0.65,
                 corridor_half_width_m=0.32,
                 rotation_clearance_radius_m=0.48,

@@ -99,3 +99,67 @@ def test_long_route_mirrors_only_unsigned_support():
             allow_taught_path_support_recovery=True)
         assert result["mirror_consensus"]["mirrored_evaluated"] == (direction == 0)
         assert len(planner.calls) == (1 if direction else 2)
+
+
+def test_confirmed_center_retains_unsigned_permission_in_both_views():
+    image = Image.new("RGB", (4, 4))
+    poses = [PoseSample(i, 0.0, 0.0, 0.0) for i in range(4)]
+    planner = FakePlanner(dict(ABSTAIN), selection(.0, .2, -.3))
+    out = plan_mirror_consensus(
+        planner, observations=[image]*4, goal_image=image, poses=poses, mode="consensus",
+        centered_visual=True, fixed_pool_lateral_execution_authorized=True,
+    )
+    assert len(planner.calls) == 2
+    assert all(call['fixed_pool_lateral_execution_authorized'] for call in planner.calls)
+    assert out["mirror_consensus"]["centered_visual_pair"]
+    assert out["selected_first_action"][2] < 0
+
+
+def test_centered_switch_does_not_override_other_restrictions():
+    image = Image.new("RGB", (4, 4))
+    poses = [PoseSample(i, 0.0, 0.0, 0.0) for i in range(4)]
+    for mode, extra in [
+        ("consensus", dict(route_intent_direction=1)),
+        ("consensus", dict(route_intent_direction=-1)),
+        ("consensus", dict(strict_route_intent=True)),
+        ("consensus", dict(allow_directional_recovery=True)),
+        ("consensus", dict(allow_taught_path_support_recovery=True)),
+        ("off", {}),
+    ]:
+        planner = FakePlanner(dict(ABSTAIN), selection(.0, .2, -.3))
+        out = plan_mirror_consensus(
+            planner, observations=[image]*4, goal_image=image, poses=poses, mode=mode,
+            centered_visual=True, fixed_pool_lateral_execution_authorized=True, **extra,
+        )
+        assert len(planner.calls) == 1
+        assert out['abstained']
+
+
+def test_centered_fallback_keeps_accepted_plan_without_extra_inference():
+    image = Image.new("RGB", (4, 4))
+    poses = [PoseSample(i, 0.0, 0.0, 0.0) for i in range(4)]
+    for mode in ("fallback", "consensus"):
+        for sign in (-1, 0, 1):
+            direct = selection(.0, sign * .1, -.2)
+            planner = FakePlanner(direct, selection(.0, .2, -.9))
+            result = plan_mirror_consensus(
+                planner, observations=[image]*4, goal_image=image, poses=poses,
+                mode=mode, centered_visual=True, fixed_pool_lateral_execution_authorized=True,
+            )
+            assert len(planner.calls) == 1
+            assert np.array_equal(result["selected_actions_h4"], direct["selected_actions_h4"])
+            assert result["mirror_consensus"]["source"] == "direct"
+
+
+def test_centered_fallback_preserves_double_abstention():
+    image = Image.new("RGB", (4, 4))
+    poses = [PoseSample(i, 0.0, 0.0, 0.0) for i in range(4)]
+    for mode in ("fallback", "consensus"):
+        planner = FakePlanner(dict(ABSTAIN), dict(ABSTAIN))
+        result = plan_mirror_consensus(
+            planner, observations=[image]*4, goal_image=image, poses=poses, mode=mode,
+            centered_visual=True, fixed_pool_lateral_execution_authorized=True,
+        )
+        assert len(planner.calls) == 2
+        assert result["abstained"]
+        assert not np.any(result["selected_actions_h4"])

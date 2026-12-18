@@ -32,7 +32,8 @@ from gait_command_shaping import (
     forward_gait_entry_for_command,
     shape_forward_gait_entry,
 )
-from safe_bridge_core import (
+import os
+from safe_bridge_review import (
     ClearanceRecoveryLatch,
     evaluate_ground_aware_clearance,
     motion_clearance_allows,
@@ -269,6 +270,7 @@ class SafeBridgeV5(Node):
             )
             result = evaluate_ground_aware_clearance(
                 points,
+                review_floor=os.environ.get("V70_FLOOR_REVIEW") == "1",
                 min_forward_clearance_m=(
                     self.min_forward_clearance_m
                 ),
@@ -499,11 +501,17 @@ class SafeBridgeV5(Node):
                 target_wz,
                 self.max_awz * dt,
             )
-            self.output = Twist()
-            self.output.linear.x = next_vx
-            self.output.angular.z = next_wz
-            self.publisher.publish(self.output)
-            enabled = True
+            # Limiting acceleration may preserve an earlier command component.
+            # The published twist must satisfy both current clearance gates.
+            if ((not self.forward_clear and next_vx != 0.0)
+                    or (not self.rotation_clear and next_wz != 0.0)):
+                self.publish_immediate_zero()
+            else:
+                self.output = Twist()
+                self.output.linear.x = next_vx
+                self.output.angular.z = next_wz
+                self.publisher.publish(self.output)
+                enabled = True
 
         if now - self.last_status_log >= 1.0:
             self.last_status_log = now

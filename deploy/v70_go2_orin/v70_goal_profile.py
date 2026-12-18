@@ -63,9 +63,13 @@ def validate_goal_visual_profile(
         raise ValueError("minimum_lateral_consensus must be 1..4")
     result["minimum_lateral_consensus"] = minimum
     bearing_cue = result.get("bearing_cue", "auto")
-    if bearing_cue not in {"auto", "feature_only", "profile_color"}:
+    # Preserve the ROI in legacy profiles without restoring color-based control.
+    if bearing_cue == "profile_color":
+        bearing_cue = "auto"
+        result["legacy_cue_migrated"] = True
+    if bearing_cue not in {"auto", "feature_only"}:
         raise ValueError(
-            "bearing_cue must be 'auto', 'feature_only', or 'profile_color'"
+            "bearing_cue must be 'auto' or 'feature_only'"
         )
     result["bearing_cue"] = bearing_cue
     target_center = result.get("target_center_x_norm", 0.5)

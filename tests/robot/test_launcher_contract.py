@@ -28,12 +28,13 @@ def script(path,text):
     path.write_bytes(text.encode());path.chmod(0o755);return str(path).replace('\\','/')
 
 
+@pytest.mark.parametrize('ltwm_compare', [False, True])
 @pytest.mark.parametrize('mode,manual,policy,long_route', [
     (mode, manual, policy, False)
     for mode, manual in [('shadow', False), ('live', False), ('live', True)]
     for policy in ['realrobot', 'fresh_h1']
 ] + [('shadow', False, 'realrobot', True), ('live', True, 'realrobot', True)])
-def test_real_launcher_argv_is_valid_and_no_implicit_arm(tmp_path,mode,manual,policy,long_route):
+def test_real_launcher_argv_is_valid_and_no_implicit_arm(tmp_path,mode,manual,policy,long_route,ltwm_compare):
     tools=tmp_path/'tools';tools.mkdir();log=tmp_path/'argv.log'
     fake_python=script(tools/'python.sh','''#!/usr/bin/env bash
 printf '%s\\037' "$@" > "$FAKE_ARGV_LOG.$$"
@@ -56,6 +57,12 @@ exit 0
         'V70_INTERFACE':'fake0','V70_ODOM_TOPIC':'/test/odom','V70_CLOUD_TOPIC':'/test/cloud',
         'FAKE_ARGV_LOG':str(log),'MSYS2_ARG_CONV_EXCL':'*',
         'V70_EXECUTION_POLICY':policy,
+        'V70_WAIT_FOR_PREFETCH':'1' if manual and policy=='realrobot' and not long_route else '0',
+        'V70_CURVE_TIMING':'1', 'V70_CURVE_FRESH_CHECK':'1', 'V70_CURVE_COMMON_ARC':'1',
+        'V70_CURVE_TRACKING':'1', 'V70_CURVE_PROGRESS_GUARD':'1', 'V70_CURVE_REQUIRE_PROGRESS':'1',
+        'V70_CENTERED_FALLBACK':'1' if manual and policy=='realrobot' and not long_route else '0',
+        'V70_MODEL_BEARING':'1' if manual and policy=='realrobot' and not long_route else '0',
+        'V70_TURN_LOOKAHEAD':'1' if manual and policy=='realrobot' and not long_route else '0',
         'V70_STARTUP_ALIGNMENT':'1' if manual and policy=='realrobot' else '0',
     })
     for name in ('V70_CEM_ITERATIONS','V70_ROLLING_PLAN_PREFETCH','V70_PLANNED_NEUTRAL_MOVE',
@@ -63,6 +70,9 @@ exit 0
         env.pop(name,None)
     for key in ('V70_LONG_ROUTE', 'V70_MIRROR_CONSENSUS', 'V70_SETTLE_PLAN_PREFETCH'):
         env.pop(key,None)
+    env['V70_LTWM_DIRECTION']='1' if ltwm_compare else '0'
+    if ltwm_compare and not long_route:
+        env['V70_MIRROR_CONSENSUS']='consensus'
     if long_route:
         env.pop('V70_STARTUP_ALIGNMENT')
         env.pop('V70_OPERATOR_STOP_ONLY')
@@ -78,14 +88,23 @@ exit 0
     assert ('--live' in planner)==(mode=='live')
     assert planner[planner.index('--execution-policy')+1]==policy
     assert ('--long-route' in planner)==long_route
+    assert ('--centered-fallback' in planner)==(manual and policy=='realrobot' and not long_route)
+    assert ('--model-bearing' in planner)==(manual and policy=='realrobot' and not long_route)
+    for option in ('--curve-tracking', '--curve-progress-guard', '--curve-require-progress',
+                   '--curve-fresh-check', '--curve-common-arc'):
+        assert (option in planner)==(manual and policy=='realrobot' and not long_route)
+    assert ('--turn-lookahead' in planner)==(manual and policy=='realrobot' and not long_route)
     assert ('--startup-alignment' in planner)==(long_route or (manual and policy=='realrobot'))
     assert '--disable-support-recovery' not in planner
-    assert planner[planner.index('--mirror-consensus')+1]==('consensus' if long_route else 'fallback' if policy=='realrobot' else 'off')
+    assert planner[planner.index('--mirror-consensus')+1]==('consensus' if long_route or ltwm_compare else 'fallback' if policy=='realrobot' else 'off')
+    assert ('--curve-timing' in planner)==(ltwm_compare and manual and policy=='realrobot' and not long_route)
+    assert ('--ltwm-direction' in planner)==(ltwm_compare and manual and policy=='realrobot' and not long_route)
     realrobot=policy=='realrobot'
     if mode=='live':
         assert '--async-plan-images' in planner and '--save-plan-images' in planner
         assert ('--operator-stop-only' in planner)==manual
         assert planner[planner.index('--cem-iterations')+1]==('3' if realrobot else '1')
+        assert ('--wait-for-prefetch' in planner)==(realrobot and manual and not long_route)
         assert ('--rolling-plan-prefetch' in planner)==(realrobot and manual and not long_route)
         assert ('--aggressive-navigation' in planner)==realrobot
         # realrobot scans only in automatic-arrival live runs.

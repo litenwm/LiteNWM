@@ -4,9 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-import numpy as np
-
-from v70_visual_bearing import CAMERA_HORIZONTAL_FOV_RAD
+from v70_visual_bearing import patch_bearing as startup_bearing
 
 
 @dataclass(frozen=True)
@@ -34,7 +32,7 @@ def taught_turn_limit(guide: dict) -> float | None:
     if not (guide.get("enabled") and guide.get("route_intent_trusted")
             and odometry.get("trusted") and guide.get("route_intent_mode") == "future_path_tangent"):
         return None
-    if (guide.get("startup_relocalized") or guide.get("junction_landmark_relocalized")
+    if (guide.get("startup_relocalized")
             or guide.get("entry_heading_guard") or guide.get("direction_consistency_clamp")
             or guide.get("route_intent_corridor_frames")):
         return None
@@ -67,60 +65,6 @@ def visual_allows_alignment(visual: dict, *, continuing: bool) -> bool:
         continuing and reason == "insufficient_lateral_consensus"
         and visual.get("consensus_count") == 1
     )
-
-
-def _match(similarity: np.ndarray) -> dict:
-    """Vote with central goal patches, rejecting collapsed or ambiguous matches."""
-    side = math.isqrt(len(similarity))
-    col = np.arange(side * side) % side
-    middle = (side - 1) / 2
-    # Use the central half of the image, independent of object category.
-    roi = np.abs(np.arange(side) - middle) < side / 4
-    src = np.flatnonzero(np.outer(roi, roi))
-    scores = similarity[src]
-    dst = scores.argmax(axis=1)
-    center = float(np.median(col[dst]))
-    sign = np.sign(center - middle)
-    if not sign:
-        return {"valid": False, "reason": "centered"}
-    # Require a majority cluster within two patch columns on the 14x14 grid.
-    cluster = np.abs(col[dst] - center) <= side / 6
-    best = scores[np.arange(len(src)), dst]
-    other = scores[:, (col - middle) * sign < 0].max(axis=1)
-    reciprocal = similarity.argmax(axis=0)[dst] == src
-    shift = float(np.median(col[dst] - col[src])) / side
-    valid = bool(
-        cluster.mean() >= 0.60
-        and np.unique(dst[cluster]).size >= 3
-        and np.unique(dst[cluster] // side).size >= 2
-        and (cluster & reciprocal).sum() >= 2
-        and np.median(best) >= 0.20
-        and np.median(best - other) >= 0.05
-        and sign * shift >= 0.125
-    )
-    return {
-        "valid": valid, "offset": (center - middle) / side,
-        "support": float(cluster.mean()), "shift": shift,
-        "reciprocal": int((cluster & reciprocal).sum()),
-    }
-
-
-def startup_bearing(similarities: np.ndarray, *, continuing: bool = False) -> dict:
-    """Input is two goal-to-current cosine matrices, original and reflected."""
-    if similarities.shape != (2, 196, 196) or not np.isfinite(similarities).all():
-        return {"valid": False, "reason": "invalid_features"}
-    direct, mirror = map(_match, similarities)
-    audit = {"valid": False, "direct": direct, "mirror": mirror}
-    if not direct["valid"] or not mirror["valid"]:
-        return {**audit, "reason": "weak_matches"}
-    x, y = direct["offset"], -mirror["offset"]
-    if x * y <= 0 or abs(x - y) > 0.10:
-        return {**audit, "reason": "mirror_disagreement"}
-    if min(abs(x), abs(y)) < (0.18 if continuing else 0.25):
-        return {**audit, "reason": "small_offset"}
-    # Image x increases to the right, robot yaw increases to the left.
-    return {**audit, "valid": True, "reason": "agreed",
-            "bearing_rad": math.atan(-(x + y) * math.tan(CAMERA_HORIZONTAL_FOV_RAD / 2))}
 
 
 def alignment_yaw(action, cue: dict, *, endpoint_y: float,

@@ -9,7 +9,7 @@ The planner remains responsible for selecting an action from the V70 pool.
 from __future__ import annotations
 
 import math
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import cv2
 import numpy as np
@@ -17,188 +17,64 @@ from PIL import Image
 
 
 CAMERA_HORIZONTAL_FOV_RAD = float(np.deg2rad(69.0))
-WARM_ANALYSIS_WIDTH = 480
 
 
 def _wrap_angle(value: float) -> float:
     return float((value + np.pi) % (2.0 * np.pi) - np.pi)
 
 
-def _hue_distance(hue: np.ndarray, center: float) -> np.ndarray:
-    """Return circular OpenCV-HSV hue distance on the [0, 180) scale."""
-
-    return np.abs((hue.astype(np.float32) - center + 90.0) % 180.0 - 90.0)
-
-
-def _analysis_hsv(image: Image.Image) -> np.ndarray:
-    rgb = np.asarray(image.convert("RGB"))
-    height = max(1, int(round(rgb.shape[0] * WARM_ANALYSIS_WIDTH / rgb.shape[1])))
-    resized = cv2.resize(
-        rgb,
-        (WARM_ANALYSIS_WIDTH, height),
-        interpolation=cv2.INTER_AREA,
+def _match(similarity: np.ndarray) -> dict:
+    """Vote with central goal patches, rejecting collapsed or ambiguous matches."""
+    side = math.isqrt(len(similarity))
+    col = np.arange(side * side) % side
+    middle = (side - 1) / 2
+    # Use the central half of the image, independent of object category.
+    roi = np.abs(np.arange(side) - middle) < side / 4
+    src = np.flatnonzero(np.outer(roi, roi))
+    scores = similarity[src]
+    dst = scores.argmax(axis=1)
+    center = float(np.median(col[dst]))
+    sign = np.sign(center - middle)
+    if not sign:
+        return {"valid": False, "reason": "centered"}
+    # Require a majority cluster within two patch columns on the 14x14 grid.
+    cluster = np.abs(col[dst] - center) <= side / 6
+    best = scores[np.arange(len(src)), dst]
+    other = scores[:, (col - middle) * sign < 0].max(axis=1)
+    reciprocal = similarity.argmax(axis=0)[dst] == src
+    shift = float(np.median(col[dst] - col[src])) / side
+    valid = bool(
+        cluster.mean() >= 0.60
+        and np.unique(dst[cluster]).size >= 3
+        and np.unique(dst[cluster] // side).size >= 2
+        and (cluster & reciprocal).sum() >= 2
+        and np.median(best) >= 0.20
+        and np.median(best - other) >= 0.05
+        and sign * shift >= 0.125
     )
-    return cv2.cvtColor(resized, cv2.COLOR_RGB2HSV)
-
-
-def _warm_goal_profile(goal_image: Image.Image) -> dict[str, float] | None:
-    """Extract the dominant central red/orange target when one is present.
-
-    This cue is intentionally selective. It activates for the current red
-    hydrant/orange-chair evaluation scenes and otherwise leaves the generic
-    geometric matcher in charge.
-    """
-
-    hsv = _analysis_hsv(goal_image)
-    hue, saturation, value = cv2.split(hsv)
-    height, width = hue.shape
-    warm = ((hue <= 34) | (hue >= 155)).astype(np.uint8)
-    warm &= (saturation >= 70).astype(np.uint8)
-    warm &= (value >= 55).astype(np.uint8)
-    roi = np.zeros_like(warm)
-    roi[
-        int(0.08 * height):int(0.92 * height),
-        int(0.18 * width):int(0.82 * width),
-    ] = 1
-    mask = warm & roi
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    component_count, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        mask,
-        connectivity=8,
-    )
-    best_label = 0
-    best_score = 0.0
-    for label in range(1, component_count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < max(40, int(0.002 * width * height)):
-            continue
-        center_x = float(centroids[label, 0]) / width
-        center_y = float(centroids[label, 1]) / height
-        centrality = np.exp(
-            -3.0 * ((center_x - 0.5) ** 2 + 0.35 * (center_y - 0.52) ** 2)
-        )
-        score = float(area) * float(centrality)
-        if score > best_score:
-            best_label = label
-            best_score = score
-    if best_label == 0:
-        return None
-    selected = labels == best_label
-    area = int(selected.sum())
-    if area < int(0.004 * width * height):
-        return None
-    angles = hue[selected].astype(np.float64) * (2.0 * np.pi / 180.0)
-    weights = (
-        saturation[selected].astype(np.float64)
-        * value[selected].astype(np.float64)
-    )
-    mean_angle = np.arctan2(
-        np.sum(np.sin(angles) * weights),
-        np.sum(np.cos(angles) * weights),
-    )
-    target_hue = float((mean_angle % (2.0 * np.pi)) * 180.0 / (2.0 * np.pi))
-    component_width = int(stats[best_label, cv2.CC_STAT_WIDTH])
-    component_height = int(stats[best_label, cv2.CC_STAT_HEIGHT])
     return {
-        "hue": target_hue,
-        "mean_value": float(np.mean(value[selected])),
-        "mean_saturation": float(np.mean(saturation[selected])),
-        "aspect_ratio": float(component_width / max(1, component_height)),
-        "goal_area_fraction": float(area / (width * height)),
+        "valid": valid, "offset": (center - middle) / side,
+        "support": float(cluster.mean()), "shift": shift,
+        "reciprocal": int((cluster & reciprocal).sum()),
     }
 
 
-def _profile_color_goal_profile(
-    goal_image: Image.Image,
-) -> dict[str, float] | None:
-    """Extract the dominant color inside a hash-bound target crop.
-
-    Unlike the automatic warm cue, this path is enabled only by an adjacent
-    goal profile whose SHA-256 matches the goal pixels.  The crop therefore
-    supplies the object prior; hue is learned from the image instead of being
-    hard coded.  This keeps the generic estimator unchanged for other goals.
-    """
-
-    hsv = _analysis_hsv(goal_image)
-    hue, saturation, value = cv2.split(hsv)
-    height, width = hue.shape
-    valid = (saturation >= 55) & (value >= 48)
-    valid[:int(0.025 * height), :] = False
-    valid[-max(1, int(0.025 * height)):, :] = False
-    valid[:, :int(0.025 * width)] = False
-    valid[:, -max(1, int(0.025 * width)):] = False
-    if int(valid.sum()) < max(80, int(0.01 * width * height)):
-        return None
-
-    # Saturation-weighted voting prevents pale walls/floor from determining
-    # the goal hue. Value is clipped so a small highlight cannot dominate.
-    weights = (
-        saturation[valid].astype(np.float64)
-        * np.minimum(value[valid].astype(np.float64), 210.0)
-    )
-    histogram = np.bincount(
-        hue[valid].astype(np.int32),
-        weights=weights,
-        minlength=180,
-    ).astype(np.float64)
-    # Smooth circularly because JPEG noise may split one material across
-    # adjacent hue bins.
-    padded = np.concatenate((histogram[-4:], histogram, histogram[:4]))
-    smooth = np.convolve(padded, np.ones(9, dtype=np.float64), mode="valid")
-    dominant_hue = float(int(np.argmax(smooth)) % 180)
-    color_mask = (
-        valid
-        & (_hue_distance(hue, dominant_hue) <= 12.0)
-    ).astype(np.uint8)
-    color_mask = cv2.morphologyEx(
-        color_mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)
-    )
-    color_mask = cv2.morphologyEx(
-        color_mask, cv2.MORPH_CLOSE, np.ones((4, 4), np.uint8)
-    )
-    component_count, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        color_mask,
-        connectivity=8,
-    )
-    best_label = 0
-    best_score = 0.0
-    for label in range(1, component_count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < max(64, int(0.003 * width * height)):
-            continue
-        center_x = float(centroids[label, 0]) / width
-        center_y = float(centroids[label, 1]) / height
-        centrality = float(np.exp(-2.2 * ((center_x - 0.5) ** 2)))
-        selected = labels == label
-        chroma = float(np.mean(saturation[selected])) / 255.0
-        score = float(area) * centrality * (0.55 + 0.45 * chroma)
-        if score > best_score:
-            best_label = label
-            best_score = score
-    if best_label == 0:
-        return None
-
-    selected = labels == best_label
-    area = int(selected.sum())
-    angles = hue[selected].astype(np.float64) * (2.0 * np.pi / 180.0)
-    selected_weights = (
-        saturation[selected].astype(np.float64)
-        * value[selected].astype(np.float64)
-    )
-    mean_angle = np.arctan2(
-        np.sum(np.sin(angles) * selected_weights),
-        np.sum(np.cos(angles) * selected_weights),
-    )
-    target_hue = float((mean_angle % (2.0 * np.pi)) * 180.0 / (2.0 * np.pi))
-    component_width = int(stats[best_label, cv2.CC_STAT_WIDTH])
-    component_height = int(stats[best_label, cv2.CC_STAT_HEIGHT])
-    return {
-        "hue": target_hue,
-        "mean_value": float(np.mean(value[selected])),
-        "mean_saturation": float(np.mean(saturation[selected])),
-        "aspect_ratio": float(component_width / max(1, component_height)),
-        "goal_area_fraction": float(area / (width * height)),
-    }
+def patch_bearing(similarities: np.ndarray, *, continuing: bool = False) -> dict:
+    """Input is two goal-to-current cosine matrices, original and reflected."""
+    if similarities.shape != (2, 196, 196) or not np.isfinite(similarities).all():
+        return {"valid": False, "reason": "invalid_features"}
+    direct, mirror = map(_match, similarities)
+    audit = {"valid": False, "direct": direct, "mirror": mirror}
+    if not direct["valid"] or not mirror["valid"]:
+        return {**audit, "reason": "weak_matches"}
+    x, y = direct["offset"], -mirror["offset"]
+    if x * y <= 0 or abs(x - y) > 0.10:
+        return {**audit, "reason": "mirror_disagreement"}
+    if min(abs(x), abs(y)) < (0.18 if continuing else 0.25):
+        return {**audit, "reason": "small_offset"}
+    # Image x increases to the right, robot yaw increases to the left.
+    return {**audit, "valid": True, "reason": "agreed",
+            "bearing_rad": math.atan(-(x + y) * math.tan(CAMERA_HORIZONTAL_FOV_RAD / 2))}
 
 
 def _pose_corrected_bearing(
@@ -212,187 +88,6 @@ def _pose_corrected_bearing(
     bearing = _wrap_angle(float(yaw_offset_rad) + camera_bearing)
     corrected_center = 0.5 - bearing / CAMERA_HORIZONTAL_FOV_RAD
     return bearing, corrected_center
-
-
-def _recover_exposed_warm_mask(
-    hsv: np.ndarray, strict_mask: np.ndarray, profile: dict[str, float],
-) -> tuple[np.ndarray, dict[str, Any]]:
-    """Grow bright, strictly colored seeds into connected pale warm pixels.
-
-    Achromatic glare cannot seed or join a target. Shape, support, floor
-    position and bounded growth prevent a pale wall from becoming a target.
-    """
-    hue, saturation, value = cv2.split(hsv)
-    height, width = hue.shape
-    relaxed = (
-        (_hue_distance(hue, float(profile["hue"])) <= 18.0)
-        & (saturation >= 32) & (value >= 160)
-    ).astype(np.uint8)
-    relaxed[:int(0.10 * height)] = 0
-    relaxed = cv2.morphologyEx(relaxed, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    relaxed = cv2.morphologyEx(relaxed, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(relaxed, connectivity=8)
-    result = strict_mask.copy()
-    recovered = []
-    for label in range(1, count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < 64:
-            continue
-        component = labels == label
-        seeds = component & (strict_mask > 0)
-        seed_area = int(seeds.sum())
-        if seed_area < 32 or area <= seed_area * 1.15 or area > seed_area * 12.0:
-            continue
-        if float(np.mean(value[component] >= 235)) < 0.25:
-            continue
-        w = int(stats[label, cv2.CC_STAT_WIDTH])
-        h = int(stats[label, cv2.CC_STAT_HEIGHT])
-        aspect = w / max(1, h)
-        agreement = np.exp(-abs(np.log(max(0.08, aspect) / max(0.08, profile["aspect_ratio"]))))
-        bottom = (stats[label, cv2.CC_STAT_TOP] + h) / height
-        center_y = centroids[label, 1] / height
-        if (agreement < 0.45 or area / (w * h) < 0.45
-                or area / (width * height) > 0.35
-                or bottom < 0.50
-                or (center_y < 0.40 and area / (width * height) < 0.055)):
-            continue
-        result[component] = 1
-        recovered.append({"seed_area": seed_area, "recovered_area": area})
-    return result, {"enabled": True, "components": recovered}
-
-
-def _warm_one_frame(
-    profile: dict[str, float],
-    observation: Image.Image,
-    *,
-    frame_index: int,
-    yaw_offset_rad: float,
-    lateral_deadband: float,
-    target_center_x_norm: float = 0.5,
-    exposure_recovery: bool = False,
-) -> dict[str, Any]:
-    hsv = _analysis_hsv(observation)
-    hue, saturation, value = cv2.split(hsv)
-    height, width = hue.shape
-    minimum_value = max(82.0, 0.55 * float(profile["mean_value"]))
-    minimum_saturation = max(
-        82.0,
-        0.58 * float(profile["mean_saturation"]),
-    )
-    mask = (
-        (_hue_distance(hue, float(profile["hue"])) <= 11.0)
-        & (saturation >= minimum_saturation)
-        & (value >= minimum_value)
-    ).astype(np.uint8)
-    mask[:int(0.10 * height), :] = 0
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    exposure_audit = {"enabled": False, "components": []}
-    if exposure_recovery:
-        mask, exposure_audit = _recover_exposed_warm_mask(hsv, mask, profile)
-    component_count, labels, stats, centroids = cv2.connectedComponentsWithStats(
-        mask,
-        connectivity=8,
-    )
-    best: tuple[float, int] | None = None
-    goal_aspect = max(0.08, float(profile["aspect_ratio"]))
-    for label in range(1, component_count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        # Eight-pixel reflections repeatedly created an opposing vote in the
-        # real runs after the chair moved to the right.  Such a component is
-        # far too small to support steering; 32 pixels is still only 0.025%
-        # of the 480-wide analysis frame and preserves genuinely distant
-        # targets seen in the recorded routes.
-        if area < 32:
-            continue
-        component_width = int(stats[label, cv2.CC_STAT_WIDTH])
-        component_height = int(stats[label, cv2.CC_STAT_HEIGHT])
-        aspect = component_width / max(1.0, float(component_height))
-        aspect_agreement = float(
-            np.exp(-abs(np.log(max(0.08, aspect) / goal_aspect)))
-        )
-        if aspect_agreement < 0.24:
-            continue
-        selected = labels == label
-        mean_value = float(np.mean(value[selected]))
-        mean_saturation = float(np.mean(saturation[selected]))
-        center_y_norm = float(centroids[label, 1]) / height
-        component_area_fraction = float(area / (width * height))
-        component_bottom_y_norm = float(
-            stats[label, cv2.CC_STAT_TOP]
-            + stats[label, cv2.CC_STAT_HEIGHT]
-        ) / height
-        # Both supported target classes are floor-standing objects.  The
-        # red building that appears late in the outdoor sequences occupies
-        # the upper image and is much less saturated; rejecting it here is
-        # essential because color alone otherwise creates a persistent left
-        # turn after the hydrant has left the field of view.  A genuinely
-        # close target may extend above this centre threshold, however.  Keep
-        # it only when it is both large and still reaches the lower half of
-        # the image; this fixes the observed close-chair dropout without
-        # re-admitting the high red-building false positive.
-        close_floor_component = bool(
-            component_area_fraction >= 0.055
-            and component_bottom_y_norm >= 0.50
-        )
-        if center_y_norm < 0.40 and not close_floor_component:
-            continue
-        score = (
-            np.sqrt(float(area))
-            * (mean_value / 255.0)
-            * (mean_saturation / 255.0)
-            * (0.35 + 0.65 * aspect_agreement)
-            * (0.70 + 0.55 * center_y_norm)
-        )
-        if best is None or score > best[0]:
-            best = (float(score), label)
-    if best is None:
-        return {
-            "frame_index": frame_index,
-            "valid": False,
-            "reason": "warm_target_not_detected",
-            "direction": 0,
-            "cue": "warm_target_color",
-            "yaw_offset_rad": float(yaw_offset_rad),
-        }
-    label = best[1]
-    center_x_norm = float(centroids[label, 0]) / width
-    center_y_norm = float(centroids[label, 1]) / height
-    component_area = int(stats[label, cv2.CC_STAT_AREA])
-    component_area_fraction = float(component_area / (width * height))
-    component_bottom_y_norm = float(
-        stats[label, cv2.CC_STAT_TOP]
-        + stats[label, cv2.CC_STAT_HEIGHT]
-    ) / height
-    bearing_rad, corrected_center_x_norm = _pose_corrected_bearing(
-        center_x_norm,
-        yaw_offset_rad,
-        target_center_x_norm,
-    )
-    angular_deadband = lateral_deadband * CAMERA_HORIZONTAL_FOV_RAD
-    direction = 1 if bearing_rad > angular_deadband else -1 if bearing_rad < -angular_deadband else 0
-    selected = labels == label
-    return {
-        "frame_index": frame_index,
-        "valid": True,
-        "reason": "warm_target_color_component",
-        "cue": "warm_target_color",
-        "direction": direction,
-        "direction_name": "left" if direction > 0 else "right" if direction < 0 else "center",
-        "raw_center_x_norm": center_x_norm,
-        "goal_target_center_x_norm": float(target_center_x_norm),
-        "projected_center_x_norm": corrected_center_x_norm,
-        "bearing_rad": bearing_rad,
-        "yaw_offset_rad": float(yaw_offset_rad),
-        "center_y_norm": center_y_norm,
-        "component_area": component_area,
-        "component_area_fraction": component_area_fraction,
-        "component_bottom_y_norm": component_bottom_y_norm,
-        "component_mean_value": float(np.mean(value[selected])),
-        "component_mean_saturation": float(np.mean(saturation[selected])),
-        "score": best[0],
-        "exposure_recovery": exposure_audit,
-    }
 
 
 def _gray(image: Image.Image) -> np.ndarray:
@@ -439,6 +134,40 @@ def _crop_goal_roi(
 
 
 
+def distinct_matches(matcher, source, target):
+    """One vote per physical point, including multi-orientation SIFT keypoints."""
+    src, a = source
+    dst, b = target
+    forward = matcher.knnMatch(a, b, k=2)
+    candidates = [p[0] for p in forward
+                  if len(p) == 2 and p[0].distance < 0.72 * p[1].distance]
+    if not candidates:
+        return []
+    reverse = {m.queryIdx: m.trainIdx for m in matcher.match(b, a)}
+    used_src, used_dst = set(), set()
+    pairs = []
+    for m in sorted(candidates, key=lambda item: item.distance):
+        if reverse.get(m.trainIdx) != m.queryIdx:
+            continue
+        left, right = src[m.queryIdx].pt, dst[m.trainIdx].pt
+        if left in used_src or right in used_dst:
+            continue
+        used_src.add(left)
+        used_dst.add(right)
+        pairs.append(m)
+    return pairs
+
+
+def valid_projection(corners: np.ndarray) -> bool:
+    """The visible image plane must preserve orientation and convexity."""
+    polygon = np.asarray(corners, dtype=np.float32).reshape(-1, 2)
+    return bool(
+        len(polygon) == 4 and np.isfinite(polygon).all()
+        and cv2.isContourConvex(polygon)
+        and cv2.contourArea(polygon, oriented=True) > 0.0
+    )
+
+
 def _one_frame(
     goal_gray: np.ndarray,
     goal_keypoints: list[Any],
@@ -463,17 +192,11 @@ def _one_frame(
         }
 
     matcher = cv2.BFMatcher(cv2.NORM_L2)
-    raw_matches = matcher.knnMatch(
-        goal_descriptors,
-        observation_descriptors,
-        k=2,
+    good = distinct_matches(
+        matcher, (goal_keypoints, goal_descriptors),
+        (observation_keypoints, observation_descriptors),
     )
-    good = [
-        pair[0]
-        for pair in raw_matches
-        if len(pair) == 2 and pair[0].distance < 0.72 * pair[1].distance
-    ]
-    if len(good) < 5:
+    if len(good) < 6:
         return {
             "frame_index": frame_index,
             "valid": False,
@@ -563,19 +286,13 @@ def _one_frame(
         goal_corners,
         homography,
     )[0]
-    projected_area_fraction = None
-    if np.isfinite(projected_corners).all():
-        projected_area = abs(
-            float(cv2.contourArea(projected_corners.astype(np.float32)))
-        )
-        candidate_fraction = projected_area / max(
-            1.0,
-            float(observation_width * observation_height),
-        )
-        # Do not let a numerically unstable homography become proximity
-        # evidence.  Bearing validity remains governed by the existing gates.
-        if math.isfinite(candidate_fraction) and 0.0 < candidate_fraction <= 1.5:
-            projected_area_fraction = float(candidate_fraction)
+    if not valid_projection(projected_corners):
+        return {"frame_index": frame_index, "valid": False, "direction": 0,
+                "reason": "invalid_projection", "inliers": inliers}
+    candidate_fraction = cv2.contourArea(projected_corners) / max(
+        1.0, float(observation_width * observation_height)
+    )
+    projected_area_fraction = candidate_fraction if 0.0 < candidate_fraction <= 1.5 else None
     if center_x_norm >= 0.5 + lateral_deadband:
         direction = -1
     elif center_x_norm <= 0.5 - lateral_deadband:
@@ -603,6 +320,28 @@ def _one_frame(
     }
 
 
+def confirmed_bearing(frames, direction: int) -> float | None:
+    """Estimate current angular error only from a consistent, fresh track.
+
+    Reprojected horizontal positions already account for camera yaw. Restrict
+    the magnitude to the newest estimate when the target approaches center.
+    No depth, target class or preferred steering side is assumed.
+    """
+    if direction not in (-1, 1) or len(frames) < 2:
+        return None
+    pair = frames[-2:]
+    if not all(f.get("valid") and f.get("direction") == direction for f in pair):
+        return None
+    if any(f.get("valid") and f.get("direction") == -direction for f in frames):
+        return None
+    angles = [f.get("bearing_rad") for f in frames
+              if f.get("valid") and f.get("direction") == direction]
+    if not all(isinstance(a, (int, float)) and math.isfinite(a)
+               and 0 < direction * a <= CAMERA_HORIZONTAL_FOV_RAD / 2 for a in angles):
+        return None
+    return float(direction * min(abs(angles[-1]), abs(float(np.median(angles)))))
+
+
 def estimate_goal_visual_bearing(
     goal_image: Image.Image,
     observations: Sequence[Image.Image],
@@ -612,21 +351,18 @@ def estimate_goal_visual_bearing(
     goal_roi_norm: Sequence[float] | None = None,
     goal_target_center_x_norm: float = 0.5,
     bearing_cue: str = "auto",
-    exposure_recovery: bool = False,
+    patch_similarities: Callable[[Image.Image, Image.Image], np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Estimate a conservative bearing from the complete four-frame snapshot.
 
     Positive direction is the existing local-frame convention (left,
     positive y). Therefore a goal on the right side of the image returns
-    -1. A selective warm-target component can be acted on immediately when
-    no valid frame opposes it; the generic feature cue still needs temporal
-    confirmation downstream. Split evidence never authorizes lateral motion.
+    -1. SIFT establishes geometric scale. If geometry is sparse, matching
+    spatial DINO features can contribute bearing votes but never scale.
     """
 
-    if bearing_cue not in {"auto", "feature_only", "profile_color"}:
-        raise ValueError(
-            "bearing cue must be 'auto', 'feature_only', or 'profile_color'"
-        )
+    if bearing_cue not in {"auto", "feature_only"}:
+        raise ValueError("bearing cue must be 'auto' or 'feature_only'")
     if (
         isinstance(goal_target_center_x_norm, bool)
         or not np.isfinite(float(goal_target_center_x_norm))
@@ -678,98 +414,52 @@ def estimate_goal_visual_bearing(
         "goal_target_center_x_norm": target_center_x_norm,
     }
 
-    # Warm color is a useful shortcut for compact targets such as a hydrant,
-    # but it is actively harmful for scene goals containing large sofas or
-    # walls of the same color.  The hash-bound goal profile may therefore
-    # select geometry-only matching without changing the global estimator.
-    warm_profile = (
-        _warm_goal_profile(bearing_goal_image)
-        if bearing_cue == "auto"
-        else _profile_color_goal_profile(bearing_goal_image)
-        if bearing_cue == "profile_color"
-        else None
-    )
-    if warm_profile is not None:
-        warm_frames = [
-            _warm_one_frame(
-                warm_profile,
-                observation,
-                frame_index=index,
-                yaw_offset_rad=yaw_offsets[index],
-                lateral_deadband=lateral_deadband,
-                target_center_x_norm=target_center_x_norm,
-                exposure_recovery=exposure_recovery,
-            )
-            for index, observation in enumerate(recent)
-        ]
-        warm_valid = [frame for frame in warm_frames if frame.get("valid")]
-        if not warm_valid:
-            return {
-                "schema": "v70_visual_bearing_v3",
-                "valid": False,
-                "direction": 0,
-                "reason": "warm_target_not_detected_in_scan",
-                "cue": "warm_target_color",
-                "goal_color_profile": warm_profile,
-                "valid_frame_count": 0,
-                "observed_frame_count": len(recent),
-                "frames": warm_frames,
-            }
-        bearings = np.asarray(
-            [float(frame["bearing_rad"]) for frame in warm_valid],
-            dtype=np.float64,
-        )
-        median_bearing = float(np.median(bearings))
-        angular_deadband = lateral_deadband * CAMERA_HORIZONTAL_FOV_RAD
-        direction = 1 if median_bearing > angular_deadband else -1 if median_bearing < -angular_deadband else 0
-        agreeing = sum(int(frame.get("direction", 0)) == direction for frame in warm_valid) if direction else len(warm_valid)
-        opposing = sum(int(frame.get("direction", 0)) == -direction for frame in warm_valid) if direction else 0
-        corrected_center = 0.5 - median_bearing / CAMERA_HORIZONTAL_FOV_RAD
-        return {
-            "schema": "v70_visual_bearing_v3",
-            "valid": True,
-            "direction": direction,
-            "direction_name": "left" if direction > 0 else "right" if direction < 0 else "center",
-            "center_x_norm": corrected_center,
-            "bearing_rad": median_bearing,
-            "consensus_count": agreeing,
-            "opposing_count": opposing,
-            "valid_frame_count": len(warm_valid),
-            "observed_frame_count": len(recent),
-            "frames": warm_frames,
-            "cue": "warm_target_color",
-            "goal_color_profile": warm_profile,
-            "reason": "warm_target_pose_compensated",
-        }
-
     goal_gray = _gray(bearing_goal_image)
     sift = cv2.SIFT_create(nfeatures=1200)
     goal_keypoints, goal_descriptors = sift.detectAndCompute(
         goal_gray,
         None,
     )
-    if goal_descriptors is None or len(goal_keypoints) < 8:
-        return {
-            "schema": "v70_visual_bearing_v2",
-            "valid": False,
-            "direction": 0,
-            "reason": "goal_descriptors_missing",
-            "observed_frame_count": len(recent),
-            "frames": [],
-            **profile_evidence,
-        }
-
-    frames = [
-        _one_frame(
-            goal_gray,
-            goal_keypoints,
-            goal_descriptors,
-            observation,
-            frame_index=index,
-            lateral_deadband=lateral_deadband,
-        )
-        for index, observation in enumerate(recent)
-    ]
+    # Padded history must not turn a single view into multiple independent votes.
+    frames = []
+    seen = set()
+    for index in reversed(range(len(recent))):
+        observation = recent[index]
+        key = (observation.size, observation.mode, observation.tobytes())
+        if key in seen:
+            frame = {"frame_index": index, "valid": False, "direction": 0,
+                     "reason": "duplicate_observation"}
+        elif goal_descriptors is None or len(goal_keypoints) < 8:
+            frame = {"frame_index": index, "valid": False, "direction": 0,
+                     "reason": "goal_descriptors_missing"}
+        else:
+            frame = _one_frame(
+                goal_gray, goal_keypoints, goal_descriptors, observation,
+                frame_index=index, lateral_deadband=lateral_deadband,
+            )
+        seen.add(key)
+        frames.append(frame)
+    frames.reverse()
+    # Only fill gaps in the latest pair. Never replace a geometric match,
+    # including a centered match or conflicting observations.
+    if (bearing_cue == "auto" and patch_similarities is not None
+            and sum(bool(f["valid"]) for f in frames) < 2
+            and all(f["reason"] != "duplicate_observation" for f in frames[-2:])):
+        for f in frames[-2:]:
+            if f["valid"]:
+                continue
+            observation = recent[f["frame_index"]]
+            match = patch_bearing(
+                patch_similarities(observation, bearing_goal_image), continuing=True
+            )
+            f["patch_reason"] = match["reason"]
+            if match["valid"]:
+                # Convert the two reflected pixel offsets back to the same
+                # image coordinate system used by the homography estimator.
+                offset = (match["direct"]["offset"] - match["mirror"]["offset"]) / 2
+                f.update(valid=True, reason="reciprocal_patch_match",
+                         projected_center_x_norm=0.5 + offset)
+                profile_evidence["cue"] = "spatial_feature"
     for frame, yaw_offset in zip(frames, yaw_offsets):
         if frame.get("valid") and "projected_center_x_norm" in frame:
             bearing, corrected_center = _pose_corrected_bearing(
@@ -785,6 +475,14 @@ def estimate_goal_visual_bearing(
             frame["yaw_offset_rad"] = yaw_offset
             frame["direction"] = direction
             frame["direction_name"] = "left" if direction > 0 else "right" if direction < 0 else "center"
+    if profile_evidence["cue"] == "spatial_feature":
+        pair = frames[-2:]
+        if not (pair[0]["direction"] in (-1, 1)
+                and pair[0]["direction"] == pair[1]["direction"]):
+            for frame in pair:
+                if frame["reason"] == "reciprocal_patch_match":
+                    frame.update(valid=False, direction=0, reason="unconfirmed_patch")
+            profile_evidence["cue"] = "goal_roi_feature" if goal_roi else "generic_feature"
     valid_frames = [frame for frame in frames if frame.get("valid")]
     directions = [
         int(frame["direction"])
@@ -885,6 +583,7 @@ def estimate_goal_visual_bearing(
         "valid_frame_count": len(valid_frames),
         "observed_frame_count": len(recent),
         "frames": frames,
+        "bearing_rad": confirmed_bearing(frames, direction),
         "reason": "reliable_lateral_frame_no_opposition",
         **profile_evidence,
     }
@@ -912,6 +611,8 @@ def unresolved_frame_direction_conflict(
 
 
 __all__ = [
+    "distinct_matches",
+    "patch_bearing",
     "estimate_goal_visual_bearing",
     "unresolved_frame_direction_conflict",
 ]

@@ -14,6 +14,9 @@ export V70_MIRROR_CONSENSUS="${V70_MIRROR_CONSENSUS:-consensus}"
 export V70_ROLLING_PLAN_PREFETCH=0 V70_SETTLE_PLAN_PREFETCH=0
 if [[ "$1" == live ]]; then
     export V70_OPERATOR_STOP_ONLY=1
+    if [[ "${V70_LONG_SEGMENT_PREFETCH:-0}" == 1 ]]; then
+        export V70_ROLLING_PLAN_PREFETCH=1 V70_WAIT_FOR_PREFETCH=1
+    fi
     if [[ "${V70_OPERATOR_STOP_ACK:-}" != I_WILL_STOP_THE_ROBOT_MANUALLY ]]; then
         echo "Long routes require the manual stop acknowledgement (see robot/LONG_ROUTE.md)." >&2
         exit 2

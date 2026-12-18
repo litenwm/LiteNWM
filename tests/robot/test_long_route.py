@@ -81,3 +81,19 @@ def test_no_second_turn_after_anchor_switch():
     assert not target.can_continue(job, None)
     job.interlock_generation += 1
     assert not target.can_continue(job, 4)
+
+
+def test_partial_route_preserves_recording_indices(recording, tmp_path):
+    path = prepare(recording, tmp_path/'partial', start_index=5)
+    rows = [json.loads(line) for line in (path.parent/'frames.jsonl').read_text().splitlines()]
+    assert [row['index'] for row in rows] == list(range(5,17))
+    names = check_package(path, path.parent/'goal.jpg', required=True)
+    assert names[0] == 'frame_000005.jpg' and names[-1] == 'frame_000016.jpg'
+    assert digest(path.parent/'path_frames'/names[0]) == digest(recording/'path_frames'/names[0])
+
+
+@pytest.mark.parametrize('value', [-1, 15, 17, True, 0.5])
+def test_partial_route_rejects_invalid_start(recording, tmp_path, value):
+    with pytest.raises(ValueError):
+        prepare(recording, tmp_path/'invalid', start_index=value)
+    assert not (tmp_path/'invalid').exists()
