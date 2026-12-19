@@ -65,7 +65,7 @@ This entry sends no motion commands. For prepared token/action arrays, use [docs
 
 ## Go2 deployment
 
-The reference platform is Go2 EDU with Jetson Orin, Ubuntu 22.04, ROS 2 Humble and Python 3.10. Install board-compatible dependencies, configure camera/odometry/cloud and network settings, prepare a real goal, and complete preflight before running shadow mode:
+The reference platform is Go2 EDU with Jetson Orin, Ubuntu 22.04, ROS 2 Humble and Python 3.10. Install board-compatible dependencies, configure camera/odometry/cloud and network settings, [capture a goal image](robot/GOAL_IMAGES.md), and complete preflight before running shadow mode:
 
 ```bash
 bash robot/run_go2.bash shadow /absolute/path/goal.json

@@ -8,7 +8,7 @@
 
 ## Orin 导航
 
-配置好板端环境和模型后，先运行只读检查。单目标使用 `single` 和目标文件，长程使用 `long` 和路线文件。
+配置好板端环境和模型后，先运行只读检查。单目标使用 `single` 和目标文件（见[目标图拍摄指南与实拍示例](GOAL_IMAGES.md)），长程使用 `long` 和路线文件。
 
 ```bash
 bash robot/run_orin.bash single check /path/to/goal.json
@@ -92,7 +92,7 @@ source "$V70_SENSOR_SETUP"
 
 ## Shadow / live / 停止
 
-复制 `robot/goal.example.json`，填入当前机器狗拍摄的 goal 图片路径。未经真实标定保持 `arrival_calibrated=false`，不能为绕过检查把它改为 true。
+按[拍摄指南](GOAL_IMAGES.md)准备目标图，复制 [goal.example.json](goal.example.json)，将 `goals[0].image` 设为图片的绝对路径。未经真实标定保持 `arrival_calibrated=false`，不能为绕过检查把它改为 true。
 
 ```bash
 touch /tmp/go2_nav_stop

@@ -73,7 +73,7 @@ python -m pip install -e '.[encoder,data,analysis,dev]'
 
 ## Go2 部署
 
-参考平台为 Unitree Go2 EDU、Jetson Orin、Ubuntu 22.04、ROS 2 Humble 与 Python 3.10。完成设备依赖、相机、里程计、点云和网络配置，准备目标图像并通过预检后，先运行影子模式：
+参考平台为 Unitree Go2 EDU、Jetson Orin、Ubuntu 22.04、ROS 2 Humble 与 Python 3.10。完成设备依赖、相机、里程计、点云和网络配置，按[拍摄指南与实拍示例](robot/GOAL_IMAGES.md)准备目标图像并通过预检后，先运行影子模式：
 
 ```bash
 bash robot/run_go2.bash shadow /absolute/path/goal.json
